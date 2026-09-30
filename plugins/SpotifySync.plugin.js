@@ -219,7 +219,7 @@ module.exports = class SpotifySync {
 
     // ═══════════════════ CONSTRUCTOR ═══════════════════
     constructor(meta) {
-        this.meta = meta;
+        this.meta = meta || { name: 'SpotifySync', version: '3.1.0' };
         this.ws = null;
         this.shouldReconnect = false;
         this.isConnectedToSolari = false;
@@ -377,7 +377,7 @@ module.exports = class SpotifySync {
         }
 
         return [
-            { type: 'custom_header', title: this.t('title'), version: this.meta.version || '3.0.1' },
+            { type: 'custom_header', title: this.t('title'), version: `v${(this.meta && this.meta.version) || '3.1.0'}` },
             { type: 'status_card', id: 'solariStatus', label: this.t('solari'), status: this.isConnectedToSolari ? 'connected' : 'disconnected' },
             {
                 type: 'group', label: 'Display & Aesthetics', children: displayChildren
@@ -4122,7 +4122,7 @@ module.exports = class SpotifySync {
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
                     <h2 style="color:#fff;margin:0;display:flex;align-items:center;gap:8px;">
                         <span style="color:#1DB954;">🎵</span> ${this.t('title')}
-                        <span style="color:rgba(255,255,255,0.35);font-size:0.5em;font-weight:600;padding:3px 8px;border-radius:12px;background:rgba(255,255,255,0.08);">${this.t('devVersionNotice')}</span>
+                        <span style="color:rgba(255,255,255,0.5);font-size:0.55em;font-weight:600;padding:3px 8px;border-radius:12px;background:rgba(255,255,255,0.08);">v${(this.meta && this.meta.version) || '3.1.0'}</span>
                     </h2>
                     <select id="ss2-lang" style="background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.15);border-radius:6px;color:#fff;padding:5px 8px;">
                         <option value="en" ${this.config.language === 'en' ? 'selected' : ''}>English</option>
