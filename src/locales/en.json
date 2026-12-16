@@ -42,6 +42,7 @@
     "activateNotice": "Activate the plugin in BetterDiscord settings!",
     "bdBrokenTitle": "BetterDiscord is Broken",
     "bdBrokenDesc": "A Discord update removed the BetterDiscord injection. Reinstall to restore plugins.",
+    "bdPhoenixBlockedError": "Discord Phoenix (Rust) detected. BetterDiscord is not supported on Discord Phoenix.",
     "bdReinstall": "Reinstall",
     "trash": "Trash Can"
   },

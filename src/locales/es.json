@@ -42,6 +42,7 @@
     "activateNotice": "¡Activa el plugin en el menú de BetterDiscord!",
     "bdBrokenTitle": "BetterDiscord Detectado como Roto",
     "bdBrokenDesc": "Una actualización de Discord rompió BetterDiscord. Reinstálalo.",
+    "bdPhoenixBlockedError": "Discord Phoenix (Rust) detectado. BetterDiscord no es compatible con Discord Phoenix.",
     "bdReinstall": "Reinstalar",
     "trash": "Papelera"
   },

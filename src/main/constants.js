@@ -15,6 +15,7 @@ module.exports = {
     // WebSocket Server
     WS_HOST: '127.0.0.1',
     WS_PORT: 6464,
+    WS_FALLBACK_PORTS: [6464, 16464, 16465, 16466, 16467],
 
     // Data Storage
     DATA_FILENAME: 'customrp-data.json',
@@ -81,6 +82,7 @@ module.exports = {
 
     // SoundBoard
     SOUNDBOARD_DEFAULT_PORT: 6465,
+    SOUNDBOARD_MAX_PORT_RETRIES: 15,
 
     // Auto-Updater URLs (electron-updater Generic Provider)
     UPDATE_URL_PRIMARY: 'https://github.com/TheDroidBR/Solari/releases/latest/download',

@@ -106,6 +106,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'check-update-silent',
             'soundboard:check-driver-installed',
             'get-client-id',
+            'get-ws-port',
             'net:fetch-resource',
             'plugins:fetch-bypass',
             // SoundBoard handlers

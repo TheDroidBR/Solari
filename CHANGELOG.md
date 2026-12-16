@@ -1,14 +1,25 @@
-## [2.0.2] - 2026-09-17
-**UPDATE 2.0.2: 1-CLICK SPOTIFY PREMIUM AUTO-CONNECT, LOCAL OAUTH LOOPBACK INTERCEPTION & SPOTIFYSYNC INTEGRATION**
+## [2.0.2] - 2026-12-16
+**UPDATE 2.0.2: DISCORD PHOENIX (RUST) COMPATIBILITY, MULTI-ACCOUNT PORT RESILIENCE, 1-CLICK SPOTIFY PREMIUM AUTO-CONNECT & LOCAL OAUTH INTERCEPTION**
 
 ---
 
 ## ✨ New Features
+*   **Discord Phoenix (Rust Client) Compatibility & BetterDiscord Safety**:
+    *   *Phoenix Distribution Detection (`detectDiscordDistribution`)*: Inspects `launcher_settings.toml` (`distribution = "phoenix"`) and `phoenix-*` client directories across Discord flavors (`Discord`, `DiscordCanary`, `DiscordPTB`) to recognize when Discord is running on the new Rust architecture instead of Electron.
+    *   *Auto-Repair Loop & Process Kill Protection*: Prevents `checkBDStatus()` and `startBDBackgroundPolling()` from misclassifying Phoenix as `broken` or `incompatible`, eliminating unintended `taskkill /F /IM Discord.exe /T` restarts against Discord Phoenix. Both manual BetterDiscord install/repair actions (`actualInstallBDLogic`) and uninstallation (`plugin:uninstall-bd`) safely handle Phoenix without terminating the running client.
+    *   *Dedicated Phoenix UI Status & Setup Wizard Handling*: Added a dedicated informational banner (`#bd-warning-phoenix`), status badge, and localized PT-BR/EN/ES guidance in both the Plugins tab and Setup Wizard explaining that BetterDiscord plugins are unavailable on Phoenix while Rich Presence, Auto-Detect, SoundBoard, and the Browser Extension continue working normally.
 *   **1-Click Spotify Premium Auto-Connect**: Streamlined Spotify Premium account linking into a seamless, zero-copy authentication flow that eliminates manual URL copying and pasting:
     *   *Local Loopback OAuth Server (`127.0.0.1:8888`)*: Embedded an ephemeral, background HTTP callback server in the main process (`startSpotifyAuthCallbackServer`) that listens on `http://127.0.0.1:8888/callback` specifically during authorization handshakes.
-    *   *Automatic Authorization Code Interception*: Automatically captures incoming Spotify OAuth `code` query parameters upon redirection and relays them directly to the `SpotifySync` BetterDiscord plugin via the local WebSocket bridge (`ws://127.0.0.1:6464`) with payload `{ type: 'finish_spotify_auth', code }`.
+    *   *Automatic Authorization Code Interception*: Automatically captures incoming Spotify OAuth `code` query parameters upon redirection and relays them directly to the `SpotifySync` BetterDiscord plugin via the local WebSocket bridge with payload `{ type: 'finish_spotify_auth', code }`.
     *   *Branded Auto-Closing Success Page*: Serves a polished, dark-mode confirmation card ("🎵 Conexão Concluída!") styled to match Solari's aesthetic (`#0d0e15`) with Spotify emerald accents (`#1DB954`), complete with an automatic script that safely closes the browser tab after 3 seconds (`setTimeout(() => window.close(), 3000)`).
     *   *Resource-Safe Lifecycle & Auto-Teardown*: Implemented an automatic 20-second teardown timeout that cleanly closes the HTTP server and releases port 8888 after successful callback handling or timeout, preventing background socket leaks or persistent port occupation.
+
+## 🐛 Bug Fixes
+*   **WebSocket Port `6464` Collision Defense (`EADDRINUSE`)**: Discord Phoenix multi-account sessions bind sequential RPC ports starting at `6463` (`6463`, `6464`, `6465`, ...), which previously triggered an unhandled `EADDRINUSE` error when Discord launched before Solari.
+    *   *Automatic Port Fallback (`WS_FALLBACK_PORTS`)*: Refactored `initializeWebSocketServer()` to bind `6464` first (preserving backward compatibility) and fall back cleanly to `16464–16467` outside Discord's `6463–6472` RPC range if `6464` is occupied. Exposed `get-ws-port` IPC so the Settings connection test always targets the active port.
+    *   *Handshake Verification & Extension Discovery (`handshake_ack`)*: Added `handshake_ack` responses from Solari APP and updated `solari-extension/offscreen.js` to probe `[6464, 16464, 16465, 16466, 16467]`, rejecting Discord Phoenix RPC sockets (such as close code `4004 Invalid Version`) instead of looping reconnects.
+    *   *SoundBoard Port Retry Expansion*: Raised `SOUNDBOARD_MAX_PORT_RETRIES` to `15` (`6465–6479`) so up to 10 concurrent Discord RPC instances cannot exhaust SoundBoard port selection.
+    *   *WebSocket Client Null Guard*: Guarded `wss.clients` inspection in `checkBDStatus()` during startup or fallback transitions.
 
 ## ⚡ General Changes
 *   **Bi-Directional Spotify Auth IPC & WebSocket Orchestration**:

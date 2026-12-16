@@ -3231,11 +3231,12 @@ sendToastBtn?.addEventListener('click', () => {
 });
 
 // Test Connection
-testConnectionBtn?.addEventListener('click', () => {
+testConnectionBtn?.addEventListener('click', async () => {
     testResult.textContent = t('connection.testing');
     testResult.style.color = '#fff';
     try {
-        const ws = new WebSocket('ws://127.0.0.1:6464');
+        const wsPort = await ipcRenderer.invoke('get-ws-port').catch(() => 6464);
+        const ws = new WebSocket(`ws://127.0.0.1:${wsPort || 6464}`);
         ws.onopen = () => {
             testResult.textContent = t('connection.success');
             testResult.style.color = '#4ade80';
@@ -5053,6 +5054,7 @@ var PluginsTabManager = {
             const incompatibleBanner = document.getElementById('bd-warning-incompatible');
             const repairingBanner = document.getElementById('bd-warning-repairing');
             const pendingBanner = document.getElementById('bd-warning-pending');
+            const phoenixBanner = document.getElementById('bd-warning-phoenix');
 
             if (notInstalledBanner) notInstalledBanner.style.display = 'none';
             if (brokenBanner) brokenBanner.style.display = 'none';
@@ -5060,6 +5062,7 @@ var PluginsTabManager = {
             if (incompatibleBanner) incompatibleBanner.style.display = 'none';
             if (repairingBanner) repairingBanner.style.display = 'none';
             if (pendingBanner) pendingBanner.style.display = 'none';
+            if (phoenixBanner) phoenixBanner.style.display = 'none';
 
             if (indicator) {
                 indicator.className = 'bd-status-badge';
@@ -5109,6 +5112,21 @@ var PluginsTabManager = {
                 if (labelEl) {
                     labelEl.setAttribute('data-i18n', 'pluginStore.bdBtnWaitUpdate');
                     labelEl.textContent = t('pluginStore.bdBtnWaitUpdate') || 'Aguardando Update';
+                }
+                if (headerBtn) headerBtn.disabled = true;
+            } else if (result.status === 'phoenix') {
+                if (phoenixBanner) phoenixBanner.style.display = 'flex';
+                if (indicator) {
+                    indicator.classList.add('bd-status-broken');
+                    indicator.title = 'Discord Phoenix (Rust) detected — BetterDiscord unavailable';
+                    if (text) {
+                        text.setAttribute('data-i18n', 'pluginStore.bdStatusPhoenix');
+                        text.textContent = t('pluginStore.bdStatusPhoenix') || 'Phoenix (Sem BD)';
+                    }
+                }
+                if (labelEl) {
+                    labelEl.setAttribute('data-i18n', 'pluginStore.bdBtnPhoenix');
+                    labelEl.textContent = t('pluginStore.bdBtnPhoenix') || 'Indisponível';
                 }
                 if (headerBtn) headerBtn.disabled = true;
             } else if (result.status === 'repairing') {
@@ -5271,7 +5289,11 @@ var PluginsTabManager = {
                             text.innerHTML = t('pluginStore.bdManagerDiscordClosed') || 'Discord fechado';
                             text.style.color = ''; // reset
                         } else {
-                            if (this.lastBDStatus === 'incompatible' || this.lastBDStatus === 'incompatible_update') {
+                            if (this.lastBDStatus === 'phoenix') {
+                                text.setAttribute('data-i18n', 'pluginStore.bdStatusPhoenix');
+                                text.innerHTML = t('pluginStore.bdStatusPhoenix') || 'Phoenix (Sem BD)';
+                                text.style.color = '#f59e0b';
+                            } else if (this.lastBDStatus === 'incompatible' || this.lastBDStatus === 'incompatible_update') {
                                 text.setAttribute('data-i18n', 'pluginStore.bdStatusIncompatible');
                                 text.innerHTML = t('pluginStore.bdStatusIncompatible') || 'Incompatível';
                                 text.style.color = '#ef4444'; // error red
@@ -5290,7 +5312,7 @@ var PluginsTabManager = {
                             }
                         }
                     }
-                    if (stepsContainer) stepsContainer.style.display = discordRunning ? 'block' : 'none';
+                    if (stepsContainer) stepsContainer.style.display = (discordRunning && this.lastBDStatus !== 'phoenix') ? 'block' : 'none';
 
                     // Version check for update button
                     let isOutdated = false;
@@ -5376,7 +5398,7 @@ var PluginsTabManager = {
 
         if (data.active) {
             // Clear all warning banners if SolariManager is connected (BD is definitely working)
-            ['not-installed', 'broken', 'outdated', 'incompatible', 'repairing'].forEach(id => {
+            ['not-installed', 'broken', 'outdated', 'incompatible', 'repairing', 'phoenix'].forEach(id => {
                 const el = document.getElementById(`bd-warning-${id}`);
                 if (el) el.style.display = 'none';
             });
@@ -7268,6 +7290,7 @@ async function checkWizardBdStatus() {
         const btnLabel = actionBtn.querySelector('.btn-label');
 
         if (status === 'ok') {
+            actionBtn.disabled = false;
             badge.classList.add('status-ok');
             badge.textContent = `${t('wizard.bdStatusInstalled') || 'Instalado e Ativo'} ${version ? `(v${version})` : ''}`;
             
@@ -7276,7 +7299,17 @@ async function checkWizardBdStatus() {
                 btnLabel.textContent = t('wizard.bdBtnReinstall') || 'Reinstalar / Reparar';
             }
             if (uninstallBtn) uninstallBtn.classList.remove('hidden');
+        } else if (status === 'phoenix') {
+            badge.classList.add('status-broken');
+            badge.textContent = t('wizard.bdStatusPhoenix') || 'Discord Phoenix (Sem BD)';
+            actionBtn.disabled = true;
+            if (btnLabel) {
+                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnPhoenix');
+                btnLabel.textContent = t('wizard.bdBtnPhoenix') || 'Indisponível no Phoenix';
+            }
+            if (uninstallBtn) uninstallBtn.classList.add('hidden');
         } else if (status === 'broken' || status === 'incompatible' || status === 'incompatible_update') {
+            actionBtn.disabled = false;
             badge.classList.add('status-broken');
             badge.textContent = t('wizard.bdStatusBroken') || 'Danificado / Incompatível';
             
@@ -7290,6 +7323,7 @@ async function checkWizardBdStatus() {
             badge.textContent = t('wizard.bdStatusUninstalling') || 'Desinstalando...';
             if (uninstallBtn) uninstallBtn.classList.add('hidden');
         } else if (status === 'pending_update' || status === 'outdated') {
+            actionBtn.disabled = false;
             badge.classList.add('status-broken');
             badge.textContent = t('wizard.bdStatusOutdated') || 'Atualização Pendente';
             
@@ -7300,6 +7334,7 @@ async function checkWizardBdStatus() {
             if (uninstallBtn) uninstallBtn.classList.remove('hidden');
         } else {
             // not_installed or fallback
+            actionBtn.disabled = false;
             badge.classList.add('status-missing');
             badge.textContent = t('wizard.bdStatusNotInstalled') || 'Não Instalado ❌';
             

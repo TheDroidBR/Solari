@@ -150,6 +150,7 @@ function getProfileCardStore() {
 }
 
 let wss;
+let activeWsPort = CONSTANTS.WS_PORT;
 let isEnabled = true;
 let isQuitting = false;
 let telemetryWindow = null; // v1.11.1: Shared window for telemetry fallback
@@ -4042,30 +4043,36 @@ ipcMain.handle('plugin:uninstall-bd', async () => {
             });
         };
 
-        // 2. Kill Discord
-        console.log('[BD UNINSTALLER] Killing Discord...');
-        if (process.platform === 'win32') {
-            await Promise.all([
-                killProcess('Discord.exe'),
-                killProcess('DiscordCanary.exe'),
-                killProcess('DiscordPTB.exe')
-            ]);
+        const dist = detectDiscordDistribution();
+
+        // 2. Kill Discord (skip killing Phoenix since it does not load Electron BD files)
+        if (!dist.isPhoenix) {
+            console.log('[BD UNINSTALLER] Killing Discord...');
+            if (process.platform === 'win32') {
+                await Promise.all([
+                    killProcess('Discord.exe'),
+                    killProcess('DiscordCanary.exe'),
+                    killProcess('DiscordPTB.exe')
+                ]);
+            } else {
+                await new Promise((resolve) => {
+                    exec('pkill -f Discord', () => resolve());
+                });
+            }
+
+            // Wait 2.5 seconds for OS to clean up processes and handles
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+
+            // Check if Discord is still running (suggests elevation / Access Denied)
+            const stillRunning = await isDiscordRunning();
+            if (stillRunning) {
+                console.log('[BD UNINSTALLER] Discord is still running after kill attempt.');
+                const err = new Error('O Discord está aberto e não pôde ser fechado automaticamente (Acesso Negado). Por favor, feche o Discord manualmente (no Gerenciador de Tarefas ou bandeja) e tente novamente.');
+                err.code = 'EBUSY';
+                throw err;
+            }
         } else {
-            await new Promise((resolve) => {
-                exec('pkill -f Discord', () => resolve());
-            });
-        }
-
-        // Wait 2.5 seconds for OS to clean up processes and handles
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-
-        // Check if Discord is still running (suggests elevation / Access Denied)
-        const stillRunning = await isDiscordRunning();
-        if (stillRunning) {
-            console.log('[BD UNINSTALLER] Discord is still running after kill attempt.');
-            const err = new Error('O Discord está aberto e não pôde ser fechado automaticamente (Acesso Negado). Por favor, feche o Discord manualmente (no Gerenciador de Tarefas ou bandeja) e tente novamente.');
-            err.code = 'EBUSY';
-            throw err;
+            console.log('[BD UNINSTALLER] Discord Phoenix detected — cleaning legacy BD files without closing Phoenix.');
         }
 
         const bdAsarPath = path.join(app.getPath('appData'), 'BetterDiscord', 'data', 'betterdiscord.asar');
@@ -4127,19 +4134,21 @@ ipcMain.handle('plugin:uninstall-bd', async () => {
             process.noAsar = prevNoAsar;
         }
 
-        // 5. Restart Discord
-        console.log('[BD UNINSTALLER] Restarting Discord...');
-        const updateExe = path.join(discordBase, 'Update.exe');
-        if (fs.existsSync(updateExe)) {
-            const child = spawn(updateExe, ['--processStart', 'Discord.exe'], {
-                detached: true,
-                stdio: 'ignore'
-            });
-            child.unref();
+        // 5. Restart Discord (only when Electron Discord was stopped)
+        if (!dist.isPhoenix) {
+            console.log('[BD UNINSTALLER] Restarting Discord...');
+            const updateExe = path.join(discordBase, 'Update.exe');
+            if (fs.existsSync(updateExe)) {
+                const child = spawn(updateExe, ['--processStart', 'Discord.exe'], {
+                    detached: true,
+                    stdio: 'ignore'
+                });
+                child.unref();
+            }
         }
 
         console.log('[BD UNINSTALLER] Complete!');
-        broadcastBDStatus('not_installed');
+        broadcastBDStatus(dist.isPhoenix ? 'phoenix' : 'not_installed');
         return { success: true };
     } catch (e) {
         console.error('[BD UNINSTALLER] Error:', e);
@@ -4313,13 +4322,56 @@ function isSolariManagerEnabledInBD() {
     } catch { return false; }
 }
 
-// Reusable logic for BetterDiscord Check (v1.8.2 — with pending-update detection)
+// Detect whether Discord is running on Phoenix (Rust client) instead of Electron
+function detectDiscordDistribution() {
+    if (process.platform !== 'win32') {
+        return { isPhoenix: false, flavor: null, reason: null };
+    }
+    const localAppData = process.env.LOCALAPPDATA;
+    if (!localAppData) {
+        return { isPhoenix: false, flavor: null, reason: null };
+    }
+
+    const flavors = ['Discord', 'DiscordCanary', 'DiscordPTB'];
+    for (const flavor of flavors) {
+        const discordBase = path.join(localAppData, flavor);
+        if (!fs.existsSync(discordBase)) continue;
+
+        try {
+            const launcherSettingsPath = path.join(discordBase, 'launcher_settings.toml');
+            if (fs.existsSync(launcherSettingsPath)) {
+                const toml = fs.readFileSync(launcherSettingsPath, 'utf8');
+                if (/distribution\s*=\s*["']phoenix["']/i.test(toml)) {
+                    return { isPhoenix: true, flavor, reason: 'launcher_settings.toml' };
+                }
+                if (/distribution\s*=\s*["'](?:electron|legacy|app)["']/i.test(toml)) {
+                    continue;
+                }
+            }
+
+            const entries = fs.readdirSync(discordBase);
+            const hasPhoenixDir = entries.some(d => d.startsWith('phoenix-'));
+            const hasAppDir = entries.some(d => d.startsWith('app-'));
+            if (hasPhoenixDir && !hasAppDir) {
+                return { isPhoenix: true, flavor, reason: 'phoenix-dir-only' };
+            }
+        } catch (e) {
+            // Ignore filesystem race conditions
+        }
+    }
+
+    return { isPhoenix: false, flavor: null, reason: null };
+}
+
+// Reusable logic for BetterDiscord Check (v1.8.2 — with pending-update and Phoenix detection)
 
 async function checkBDStatus() {
     if (isUninstalling) {
         return { status: 'uninstalling' };
     }
-    const smConnected = Array.from(wss.clients).some(c => c.isSolariManager && c.readyState === 1); // Move to top to avoid ReferenceError (Bug 14)
+    const smConnected = (wss && wss.clients)
+        ? Array.from(wss.clients).some(c => c.isSolariManager && c.readyState === 1)
+        : false;
     try {
         const bdPath = path.join(app.getPath('appData'), 'BetterDiscord');
         const bdDataPath = path.join(bdPath, 'data');
@@ -4336,6 +4388,16 @@ async function checkBDStatus() {
 
         const asarExists = fs.existsSync(bdAsarPath);
         process.noAsar = prevNoAsar;
+
+        const dist = detectDiscordDistribution();
+        if (!smConnected && dist.isPhoenix) {
+            bdIncompatibleCounter = 0;
+            return {
+                status: 'phoenix',
+                discordFlavor: dist.flavor,
+                bdVersion: asarExists ? getLocalBDVersion(bdAsarPath) : null
+            };
+        }
 
         let injectionFoundInLatest = false;
         let injectionFoundInOlder = false;
@@ -4545,6 +4607,14 @@ async function performBDRepair() {
 async function actualInstallBDLogic() {
     console.log('========== [BD REPAIR LOGIC] START ==========');
     try {
+        const dist = detectDiscordDistribution();
+        if (dist.isPhoenix) {
+            console.log(`[BD REPAIR] Aborted: Discord Phoenix (${dist.flavor}) is active and does not support BetterDiscord.`);
+            return {
+                success: false,
+                error: t_main('pluginStore.bdPhoenixBlockedError', 'Discord Phoenix (Rust) detected. BetterDiscord is not supported on Discord Phoenix.')
+            };
+        }
         const appDataPath = app.getPath('appData');
         const bdBasePath = path.join(appDataPath, 'BetterDiscord');
         const bdDataPath = path.join(bdBasePath, 'data');
@@ -5185,11 +5255,14 @@ ipcMain.handle('soundboard:import', async () => {
 
 // ===== END SOUNDBOARD HANDLERS =====
 
+ipcMain.handle('get-ws-port', () => {
+    return activeWsPort;
+});
+
 function initializeWebSocketServer() {
     if (!WebSocket || typeof WebSocket.Server === 'undefined') {
         WebSocket = require('ws');
     }
-    wss = new WebSocket.Server({ host: CONSTANTS.WS_HOST, port: CONSTANTS.WS_PORT });
 
     // Track the browser extension's WebSocket for disconnect safety net
     extensionWsId = null;
@@ -5217,9 +5290,10 @@ function initializeWebSocketServer() {
         });
     }, extPingDelay);
 
-    wss.on('connection', (ws) => {
-        const wsId = `ws_${Date.now()}`;
-        ws.on('message', async (message) => {
+    const attachWssHandlers = (server) => {
+        server.on('connection', (ws) => {
+            const wsId = `ws_${Date.now()}_${++pluginIdCounter}`;
+            ws.on('message', async (message) => {
             try {
                 const data = JSON.parse(message);
 
@@ -5276,6 +5350,18 @@ function initializeWebSocketServer() {
                                     discordRunning: true
                                 });
                             }
+                        }
+
+                        // Acknowledge handshake so extension/clients can distinguish Solari from Discord Phoenix RPC on shared ports
+                        if (pluginName === 'Solari Extension' || data.requestAck) {
+                            try {
+                                ws.send(JSON.stringify({
+                                    type: 'handshake_ack',
+                                    source: 'Solari App',
+                                    version: CONSTANTS.APP_VERSION,
+                                    port: activeWsPort
+                                }));
+                            } catch (e) { /* ignore */ }
                         }
 
                         broadcastPluginList();
@@ -5577,7 +5663,49 @@ function initializeWebSocketServer() {
         ws.on('error', (err) => {
             console.error('[Solari WSS] WebSocket client connection error:', err.message); // Handle connection errors (Bug 15)
         });
-    });
+        });
+    };
+
+    const candidatePorts = Array.isArray(CONSTANTS.WS_FALLBACK_PORTS) && CONSTANTS.WS_FALLBACK_PORTS.length > 0
+        ? CONSTANTS.WS_FALLBACK_PORTS
+        : [CONSTANTS.WS_PORT];
+
+    const tryBindPort = (index = 0) => {
+        if (index >= candidatePorts.length) {
+            console.error('[Solari WSS] Failed to bind any WebSocket port from candidates:', candidatePorts.join(', '));
+            wss = null;
+            return;
+        }
+
+        const candidatePort = candidatePorts[index];
+        const server = new WebSocket.Server({ host: CONSTANTS.WS_HOST, port: candidatePort });
+
+        const onStartupError = (err) => {
+            if (err && err.code === 'EADDRINUSE') {
+                console.warn(`[Solari WSS] Port ${candidatePort} is already in use (e.g. Discord Phoenix multi-account RPC). Trying fallback port...`);
+                try { server.close(); } catch (_) { }
+                tryBindPort(index + 1);
+            } else {
+                console.error(`[Solari WSS] Failed to bind port ${candidatePort}:`, err ? err.message : 'unknown error');
+            }
+        };
+
+        server.once('listening', () => {
+            server.removeListener('error', onStartupError);
+            activeWsPort = candidatePort;
+            wss = server;
+            console.log(`[Solari WSS] Listening on ws://${CONSTANTS.WS_HOST}:${activeWsPort}`);
+            attachWssHandlers(server);
+
+            server.on('error', (err) => {
+                console.error('[Solari WSS] Server error:', err.message);
+            });
+        });
+
+        server.once('error', onStartupError);
+    };
+
+    tryBindPort(0);
 }
 
 // ===== SOLARIMANAGER IPC HANDLERS =====

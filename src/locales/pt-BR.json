@@ -42,6 +42,7 @@
     "activateNotice": "Ative a extensão nas configurações do BetterDiscord!",
     "bdBrokenTitle": "BetterDiscord Detectado como Quebrado",
     "bdBrokenDesc": "Uma atualização do Discord removeu o BetterDiscord. Reinstale para restaurar.",
+    "bdPhoenixBlockedError": "Discord Phoenix (Rust) detectado. O BetterDiscord não é compatível com o Discord Phoenix.",
     "bdReinstall": "Reinstalar",
     "trash": "Lixeira"
   },

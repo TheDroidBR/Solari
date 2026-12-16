@@ -13,7 +13,7 @@ class SoundServer {
         this.token = token; // v1.11.1: Security token
         this.app = express();
         this.server = null;
-        this.maxPortRetries = 10;
+        this.maxPortRetries = CONSTANTS.SOUNDBOARD_MAX_PORT_RETRIES || 15;
 
         this.setupRoutes();
     }
