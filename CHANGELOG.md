@@ -1,3 +1,43 @@
+## [2.1.0] - 2026-12-25
+**UPDATE 2.1.0: MULTI-RPC & PRIORITY ORDER, DELTA UPDATES, ELECTRON 45, INSTANT SPLASH, IN-PLACE PRESET EDITING & SOLARI MEDIA v2.3.0 BRIDGE**
+
+---
+
+## ✨ New Features
+*   **Instant Splash & Cold-Boot Performance Optimization**: Renders the splash screen inside `bootstrap.js` immediately on `app.whenReady()` before parsing `index.js`, removes render-blocking Google Fonts from `splash.html` and `styles.css` (switching `index.html` to non-blocking font loading), moves plugin update checks to the background after the main window is shown, defers SoundBoard/`express`, plugin watcher, AFK checks, and admin checks off the startup critical path (with lazy IPC guards), and tightens startup update check timeouts (`3.5s` manifest / `10s` NSIS check, clearing timeout once a download begins).
+*   **Electron 45.8.2 Runtime Upgrade**: Upgraded `electron` to `45.8.2`, `electron-builder` to `26.18.0`, and `electron-updater` to `6.8.11` for latest Chromium/Node security fixes and performance improvements (baseline host release for `minHostVersion: "2.1.0"` before subsequent fast delta updates).
+*   **Discord-Style Delta Update System (`bootstrap.js` + `deltaPatchService.js`)**: Added a delta-first auto-updater with atomic `%APPDATA%\Solari\app-updates` staging, pure-Node PKZIP & SHA-256 verification, anti-brick automatic rollback after 2 failed boots, lightweight full-bundle fallback, seamless `electron-updater` NSIS fallback when `minHostVersion` increases, and an automated `npm run build:delta` release generator.
+*   **Direct In-Place Preset Editing & Saving**: Clicking a saved preset selects it for live editing (highlighted in the list with an active editing bar, real-time unsaved changes badge, and quick deselect button). Clicking **Save** with the name input empty or unchanged updates the selected preset immediately without retyping its name or clicking the replace icon; typing a new name creates a new preset (or confirms overwriting another existing preset).
+*   **Customizable Source Priority Order (`Priority & Multi-RPC` Sub-Tab)**:
+    *   *Interactive Reordering*: Reorder the 5 Rich Presence sources (**Manual Preset**, **Auto-Detect Apps & Games**, **Browser Extension**, **Auto-Detect Websites**, and **Default / Fallback**) via drag-and-drop or up/down buttons directly inside the initial Rich Presence tab, with one-click Reset to Default and live status badges (`Active`, `Connecting`, `Standby`, `Conflict`, `Idle`).
+    *   *Deterministic Tie-Breaking*: Governs which activity is displayed in Single mode and resolves Client ID collisions in Multi-RPC mode.
+*   **Multi-RPC (Multiple Simultaneous Rich Presences)**:
+    *   *Parallel Discord IPC Pool (`MultiRpcPool`)*: Opens parallel IPC connections (1 client per unique Discord Application `clientId`, up to 5 simultaneous slots) so active games, browser media, and extra manual presets can appear on Discord at the same time while keeping Slot 0 on the primary `rpcClient`.
+    *   *Pinned Extra Presets*: Pin up to 4 additional saved presets from either the **Priority & Multi-RPC** sub-tab or directly via the `📌` quick-pin button on saved preset cards. Automatically syncs on rename/edit/delete and cleanly tears down secondary IPC connections when disabled or on app exit.
+    *   *Live Slot Inspector & Conflict Detection*: Displays active, connecting, standby, missing-Client-ID, duplicate-Client-ID, and duplicate-Activity-Type conflict slots in real time (reflecting Discord's native 1-simultaneous-presence-per-Activity-Type & per-Client-ID limit without opening wasted IPC sockets).
+*   **Solari Media v2.3.0 Bridge (Full Rich Presence Upgrade)**:
+    *   *Real Artwork Thumbnails & Platform Badges*: Dynamically renders the real video, music, or stream cover as Discord's `large_image` when no custom preset image is configured and the URL is valid HTTPS (≤256 chars), while keeping the platform default icon as the `small_image` badge (or pause indicator when paused).
+    *   *Clickable Discord Action Buttons & Links*: Maps `data.url` to Discord `detailsUrl` / `largeImageLink` and appends localized action buttons from `data.buttonLabel` (strictly respecting Discord RPC's 2-button and 32-character limits without duplicating URLs).
+    *   *Backward & Forward Compatibility*: Fully compatible across mismatched versions — older extension builds (`v2.2.x`) gracefully fall back to default platform artwork, and newer extension builds (`v2.3.0+`) continue working with older desktop app versions.
+*   **Redesigned Browser Extension Tab**:
+    *   *Now Playing Hero Mini-Player*: Displays the active media's real thumbnail (with vector fallback), platform accent strip, live/paused/hidden/blacklist/incognito state pill, live progress bar, and direct remote controls (**Previous**, **Play/Pause**, **Next**, **Focus Tab**, and **Hide/Unhide Tab**).
+    *   *Unified Vector SVG Platform Icons*: Replaced emoji placeholders across Platform Toggles, Media Mapping cards, Detected Tabs, and Viewing Time statistics with crisp custom vector badges for YouTube, YouTube Music, Netflix, Twitch, and Prime Video matching the Solari Media v2.3.0 popup.
+    *   *Bi-Directional v2.3.0 Settings Sync*: Added live toggles for **Smart Auto Mode**, **Real Covers on Discord**, and **Clickable Discord Button**, synced bidirectionally with the browser extension.
+    *   *Detected Tabs Enhancements*: Added `LIVE`, `Paused`, and `Hidden` status badges plus per-tab Focus and Hide/Unhide quick action buttons (with Auto/Manual mode cursor hints).
+    *   *Outdated Extension Upgrade Banner*: Displays a non-intrusive banner when a connected extension version is older than `2.3.0`, linking directly to the Chrome Web Store update page while preserving basic functionality.
+    *   *Viewing Time Total & Reset*: Added a total viewing time pill and one-click Reset button in the statistics header (`reset-extension-stats` IPC).
+
+## 🐛 Bug Fixes
+*   **Smart Administrator Mode Warning**: Updated `checkAdminStatus()` so the elevation warning dialog only appears when a running Discord process (`Discord`, `DiscordPTB`, `DiscordCanary`, `DiscordDevelopment`) is actually detected running as Administrator while Solari is not (with added German localization and updated EN/PT/ES copy).
+*   **Incognito Toggle Label & Description**: Fixed the misleading "Incognito Tab — Allow media tracking in incognito tabs" wording across PT-BR, EN, ES, and DE locales to accurately describe **Incognito Mode (Privacy)** masking (hides media titles on Discord as "Browsing the web").
+*   **Paused Playback RPC Deduplication**: Fixed `handleBrowserMediaUpdate()` recalculating `startTimestamp` with `Date.now()` while paused (`useProgressBar = false`), which defeated `setActivity()` deduplication and triggered redundant Discord RPC updates on every heartbeat.
+*   **Detected Tabs & Mapping XSS Sanitization**: Wrapped dynamic tab titles, platform labels, and preset names with `escapeHtml()` before rendering inside `ExtensionTabManager`.
+*   **Extension Tab Grid Alignment**: Fixed the 2-column grid layout where three child cards sat directly inside `#ext-main-grid` by grouping them into balanced `.ext-col-left` and `.ext-col-right` columns with responsive single-column stacking below `980px`.
+*   **Outdated Onboarding & Guide Texts**: Updated Setup Wizard Slide 7 and the Extension Tab disconnected guide across locales to include **YouTube Music**, remove incorrect references to Firefox/Crunchyroll/Productivity & Docs, and point the tutorial button to the localized `solarirpc.com/extension` page.
+*   **Preload IPC Whitelist & Safe Forwarding**: Added extension control/status channels (`control-extension`, `reset-extension-stats`, `extension-status-update`, `extension-connected-event`, `extension-disconnected-event`, `extension-stats-reset`) to `preload.js` and switched `extension_status` forwarding to `sendToMainWindow()`.
+
+---
+
 ## [2.0.2] - 2026-12-16
 **UPDATE 2.0.2: DISCORD PHOENIX (RUST) COMPATIBILITY, MULTI-ACCOUNT PORT RESILIENCE, 1-CLICK SPOTIFY PREMIUM AUTO-CONNECT & LOCAL OAUTH INTERCEPTION**
 

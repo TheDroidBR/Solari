@@ -167,6 +167,16 @@ function loadData() {
         // Priority
         if (data.prioritySettings) _store.prioritySettings = { ..._store.prioritySettings, ...data.prioritySettings };
 
+        // Multi-RPC
+        if (data.multiRpcSettings && typeof data.multiRpcSettings === 'object') {
+            _store.multiRpcSettings = {
+                enabled: !!data.multiRpcSettings.enabled,
+                pinnedPresets: Array.isArray(data.multiRpcSettings.pinnedPresets)
+                    ? data.multiRpcSettings.pinnedPresets.filter(n => typeof n === 'string' && n.trim().length > 0)
+                    : []
+            };
+        }
+
         // Misc
         if (data.setupCompleted !== undefined) _store.setupCompleted = data.setupCompleted;
         if (data.lastSeenVersion) _store.lastSeenVersion = data.lastSeenVersion;
@@ -253,6 +263,7 @@ function _buildPayload() {
         identities: _store.identities,
         globalAppName: _store.globalAppName,
         prioritySettings: _store.prioritySettings,
+        multiRpcSettings: _store.multiRpcSettings,
         soundBoardData: _store.soundBoard ? _store.soundBoard.toJSON() : null,
         trackingUserId: _store.trackingUserId,
         ecoMode: global.ecoMode || false,

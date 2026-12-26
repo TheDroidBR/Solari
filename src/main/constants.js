@@ -5,11 +5,14 @@
  * v1.10: All magic numbers extracted here for maintainability.
  */
 
-const APP_VERSION = require('../../package.json').version;
+const versionHelper = require('./managers/versionHelper');
+const APP_VERSION = versionHelper.getAppVersion();
+const HOST_VERSION = versionHelper.getHostVersion();
 
 module.exports = {
     // App Identity
     APP_VERSION,
+    HOST_VERSION,
     APP_USER_AGENT: `Solari/${APP_VERSION}`,
 
     // WebSocket Server

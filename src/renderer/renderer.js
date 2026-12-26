@@ -78,9 +78,15 @@ const defDetailsInput = document.getElementById('defDetails');
 const defStateInput = document.getElementById('defState');
 
 window.currentLoadedPresetName = null;
+window.currentLoadedPresetIndex = -1;
 const saveDefaultBtn = document.getElementById('saveDefaultBtn');
 const presetNameInput = document.getElementById('presetName');
 const savePresetBtn = document.getElementById('savePresetBtn');
+const presetEditingBar = document.getElementById('presetEditingBar');
+const presetEditingName = document.getElementById('presetEditingName');
+const presetUnsavedBadge = document.getElementById('presetUnsavedBadge');
+const clearSelectedPresetBtn = document.getElementById('clearSelectedPresetBtn');
+let savePresetFeedbackTimer = null;
 // const presetList = document.getElementById('presetList'); // Removed static lookup
 
 const testConnectionBtn = document.getElementById('testConnectionBtn');
@@ -1367,6 +1373,9 @@ function syncSettingsUI(loadedSettings) {
     if (window.ExtensionTabManager && typeof window.ExtensionTabManager.renderMappings === 'function') {
         window.ExtensionTabManager.renderMappings();
     }
+    if (window.RpcOrchestratorUI && typeof window.RpcOrchestratorUI.render === 'function') {
+        window.RpcOrchestratorUI.render();
+    }
 }
 
 ipcRenderer.on('app-data-synced', (event, appSettings) => {
@@ -1378,6 +1387,9 @@ ipcRenderer.send('get-data');
 ipcRenderer.on('data-loaded', async (event, data) => {
     // 1. Update Global State First
     if (data.identities) identities = data.identities;
+    if (window.RpcOrchestratorUI && typeof window.RpcOrchestratorUI.applyInitialData === 'function') {
+        window.RpcOrchestratorUI.applyInitialData(data);
+    }
 
     // 2. Render presets IMMEDIATELY so UI is populated
     try {
@@ -1643,6 +1655,10 @@ ipcRenderer.on('data-loaded', async (event, data) => {
         const autoDetTgl = document.getElementById('autoDetectToggle');
         if (autoDetTgl) uiContext.setAutoDetect(autoDetTgl.checked);
     }
+
+    if (typeof updatePresetSaveUI === 'function') {
+        updatePresetSaveUI();
+    }
 });
 
 ipcRenderer.on('run-setup-wizard', () => {
@@ -1900,6 +1916,181 @@ function showConfirmModal(title, message) {
     });
 }
 
+// --- Preset Editing & Smart Save Helpers ---
+function collectPresetFromForm(name) {
+    const presetClientIdSelect = document.getElementById('presetClientId');
+    const timestampMode = Array.from(timestampRadios || []).find(r => r.checked)?.value || 'normal';
+    const rawCustomTs = (timestampMode === 'custom' && customTimestampInput?.value)
+        ? new Date(customTimestampInput.value).getTime()
+        : null;
+    return {
+        name,
+        type: parseInt(activityTypeSelect.value, 10) || 0,
+        details: detailsInput.value,
+        detailsUrl: detailsUrlInput?.value || '',
+        state: stateInput.value,
+        stateUrl: stateUrlInput?.value || '',
+        largeImageKey: largeImageInput.value,
+        largeImageText: largeImageTextInput.value,
+        largeImageLink: largeImageLinkInput?.value || '',
+        smallImageKey: smallImageInput.value,
+        smallImageText: smallImageTextInput.value,
+        smallImageLink: smallImageLinkInput?.value || '',
+        button1Label: button1LabelInput.value,
+        button1Url: button1UrlInput.value,
+        button2Label: button2LabelInput.value,
+        button2Url: button2UrlInput.value,
+        partyCurrent: parseInt(partyCurrentInput?.value, 10) || 0,
+        partyMax: parseInt(partyMaxInput?.value, 10) || 0,
+        timestampMode,
+        customTimestamp: Number.isFinite(rawCustomTs) ? rawCustomTs : null,
+        useEndTimestamp: useEndTimestamp?.checked || false,
+        useProgressBar: useProgressBarInput?.checked || false,
+        progressCurrent: progressCurrentInput?.value || '',
+        progressTotal: progressTotalInput?.value || '',
+        clientId: presetClientIdSelect ? presetClientIdSelect.value : ''
+    };
+}
+
+function getSelectedLocalPresetIndex() {
+    if (!Array.isArray(localPresets) || localPresets.length === 0) {
+        window.currentLoadedPresetIndex = -1;
+        return -1;
+    }
+    const idx = window.currentLoadedPresetIndex;
+    const name = window.currentLoadedPresetName;
+    if (typeof idx === 'number' && idx >= 0 && idx < localPresets.length && localPresets[idx]?.name === name) {
+        return idx;
+    }
+    if (name) {
+        const found = localPresets.findIndex(p => p && p.name === name);
+        window.currentLoadedPresetIndex = found;
+        return found;
+    }
+    window.currentLoadedPresetIndex = -1;
+    return -1;
+}
+
+function normalizePresetForCompare(preset) {
+    let type = preset?.type ?? 0;
+    if (type === '1' || type === 1) type = 3;
+    type = parseInt(type, 10) || 0;
+
+    const timestampMode = preset?.timestampMode || 'normal';
+    let customTimestamp = null;
+    if (timestampMode === 'custom' && preset?.customTimestamp) {
+        const tsNum = Number(preset.customTimestamp);
+        if (Number.isFinite(tsNum)) {
+            customTimestamp = Math.floor(tsNum / 60000);
+        }
+    }
+
+    return {
+        type,
+        details: String(preset?.details ?? ''),
+        detailsUrl: String(preset?.detailsUrl ?? ''),
+        state: String(preset?.state ?? ''),
+        stateUrl: String(preset?.stateUrl ?? ''),
+        largeImageKey: String(preset?.largeImageKey ?? ''),
+        largeImageText: String(preset?.largeImageText ?? ''),
+        largeImageLink: String(preset?.largeImageLink ?? ''),
+        smallImageKey: String(preset?.smallImageKey ?? ''),
+        smallImageText: String(preset?.smallImageText ?? ''),
+        smallImageLink: String(preset?.smallImageLink ?? ''),
+        button1Label: String(preset?.button1Label ?? ''),
+        button1Url: String(preset?.button1Url ?? ''),
+        button2Label: String(preset?.button2Label ?? ''),
+        button2Url: String(preset?.button2Url ?? ''),
+        partyCurrent: parseInt(preset?.partyCurrent, 10) || 0,
+        partyMax: parseInt(preset?.partyMax, 10) || 0,
+        timestampMode,
+        customTimestamp,
+        useEndTimestamp: Boolean(preset?.useEndTimestamp),
+        useProgressBar: Boolean(preset?.useProgressBar),
+        progressCurrent: String(preset?.progressCurrent ?? ''),
+        progressTotal: String(preset?.progressTotal ?? ''),
+        clientId: String(preset?.clientId ?? '')
+    };
+}
+
+function isPresetFormDirty(preset) {
+    if (!preset) return false;
+    const current = normalizePresetForCompare(collectPresetFromForm(preset.name));
+    const saved = normalizePresetForCompare(preset);
+    for (const key of Object.keys(saved)) {
+        if (current[key] !== saved[key]) return true;
+    }
+    return false;
+}
+
+function updatePresetSaveUI() {
+    const selectedIdx = getSelectedLocalPresetIndex();
+    const listEl = document.getElementById('presetList');
+    if (listEl) {
+        listEl.querySelectorAll('.preset-item').forEach(item => {
+            item.classList.toggle('is-selected', parseInt(item.dataset.index, 10) === selectedIdx);
+        });
+    }
+
+    const typedName = (presetNameInput?.value || '').trim();
+    const isFlashing = savePresetFeedbackTimer !== null;
+
+    if (selectedIdx >= 0) {
+        const selectedPreset = localPresets[selectedIdx];
+        const dirty = isPresetFormDirty(selectedPreset);
+        if (presetEditingBar) presetEditingBar.style.display = 'flex';
+        if (presetEditingName) presetEditingName.textContent = selectedPreset.name;
+        if (presetUnsavedBadge) presetUnsavedBadge.style.display = dirty ? 'inline-block' : 'none';
+        if (presetNameInput) presetNameInput.placeholder = t('presets.newNamePlaceholder') || 'New name (optional)';
+
+        if (savePresetBtn) {
+            if (typedName && typedName !== selectedPreset.name) {
+                const matchesExisting = Array.isArray(localPresets) && localPresets.some(p => p && p.name === typedName);
+                if (!isFlashing) {
+                    savePresetBtn.textContent = matchesExisting
+                        ? (t('presets.save') || 'Save')
+                        : (t('presets.saveAsNew') || 'Save New');
+                }
+                savePresetBtn.title = matchesExisting
+                    ? (t('presets.saveSelectedTooltip') || 'Save changes to "{name}"').replace('{name}', typedName)
+                    : (t('presets.saveNewTooltip') || 'Create new preset "{name}"').replace('{name}', typedName);
+                savePresetBtn.classList.remove('preset-save-dirty');
+            } else {
+                if (!isFlashing) {
+                    savePresetBtn.textContent = t('presets.save') || 'Save';
+                }
+                savePresetBtn.title = (t('presets.saveSelectedTooltip') || 'Save changes to "{name}"').replace('{name}', selectedPreset.name);
+                savePresetBtn.classList.toggle('preset-save-dirty', dirty);
+            }
+        }
+    } else {
+        if (presetEditingBar) presetEditingBar.style.display = 'none';
+        if (presetUnsavedBadge) presetUnsavedBadge.style.display = 'none';
+        if (presetNameInput) presetNameInput.placeholder = t('presets.namePlaceholder') || 'Preset Name';
+        if (savePresetBtn) {
+            if (!isFlashing) {
+                savePresetBtn.textContent = t('presets.save') || 'Save';
+            }
+            savePresetBtn.title = typedName
+                ? (t('presets.saveNewTooltip') || 'Create new preset "{name}"').replace('{name}', typedName)
+                : '';
+            savePresetBtn.classList.remove('preset-save-dirty');
+        }
+    }
+}
+window.syncPresetEditingUI = updatePresetSaveUI;
+
+function flashSavePresetButton() {
+    if (!savePresetBtn) return;
+    if (savePresetFeedbackTimer) clearTimeout(savePresetFeedbackTimer);
+    savePresetBtn.textContent = t('presets.savedButtonFeedback') || 'Saved!';
+    savePresetBtn.classList.remove('preset-save-dirty');
+    savePresetFeedbackTimer = setTimeout(() => {
+        savePresetFeedbackTimer = null;
+        updatePresetSaveUI();
+    }, 1400);
+}
+
 // --- Render Functions ---
 function renderPresets(presets) {
     const presetList = document.getElementById('presetList');
@@ -1909,14 +2100,17 @@ function renderPresets(presets) {
 
     // Defensive check
     if (!presets || !Array.isArray(presets)) {
+        updatePresetSaveUI();
         return;
     }
 
     localPresets = presets;
+    const selectedIdx = getSelectedLocalPresetIndex();
 
     presets.forEach((preset, index) => {
         const div = document.createElement('div');
-        div.className = 'preset-item';
+        div.className = index === selectedIdx ? 'preset-item is-selected' : 'preset-item';
+        div.dataset.index = String(index);
 
         let appBadge = '';
         if (preset.clientId) {
@@ -1925,78 +2119,80 @@ function renderPresets(presets) {
             appBadge = `<span class="preset-app-badge" title="Discord App: ${escapeHtml(appName)}">📱 ${escapeHtml(appName)}</span>`;
         }
 
+        const isPinned = !!(window.RpcOrchestratorUI && window.RpcOrchestratorUI.isPresetPinned(preset.name));
+        const showPinBtn = !!(window.RpcOrchestratorUI && window.RpcOrchestratorUI.isMultiEnabled());
+        const pinBtnHtml = showPinBtn
+            ? `<span class="preset-pin-btn ${isPinned ? 'is-pinned' : ''}" data-name="${escapeHtml(preset.name)}" title="${escapeHtml(isPinned ? (t('rpcOrchestrator.unpinTooltip') || 'Unpin from Multi-RPC') : (t('rpcOrchestrator.pinTooltip') || 'Pin to Multi-RPC'))}">📌</span>`
+            : '';
+
         div.innerHTML = `
       <span class="preset-name">${escapeHtml(preset.name)}</span>
       ${appBadge}
       <div class="preset-actions">
+          ${pinBtnHtml}
           <span class="preset-replace" data-index="${index}" data-name="${escapeHtml(preset.name)}" title="Substituir com dados atuais">🔄</span>
           <span class="preset-delete" data-index="${index}" data-name="${escapeHtml(preset.name)}" title="Excluir">✖</span>
       </div>
     `;
         div.addEventListener('click', async (e) => {
+            if (e.target.classList.contains('preset-pin-btn')) {
+                e.stopPropagation();
+                ipcRenderer.send('toggle-pinned-preset', e.target.dataset.name);
+                return;
+            }
             if (e.target.classList.contains('preset-delete')) {
+                const deletedIdx = parseInt(e.target.dataset.index, 10);
                 const presetName = e.target.dataset.name;
                 const confirmMsg = (t('presets.deleteConfirmMessage') || 'Are you sure you want to delete "{name}"?').replace('{name}', presetName);
                 const confirmed = await showConfirmModal(t('presets.deleteConfirmTitle') || 'Delete Preset?', confirmMsg);
                 if (confirmed) {
-                    ipcRenderer.send('delete-preset', parseInt(e.target.dataset.index));
+                    if (deletedIdx === getSelectedLocalPresetIndex()) {
+                        window.currentLoadedPresetName = null;
+                        window.currentLoadedPresetIndex = -1;
+                        saveFormState();
+                    }
+                    ipcRenderer.send('delete-preset', deletedIdx);
                     showToast('🗑️', t('presets.deleted') || 'Preset deleted!', 'info');
                 }
                 return;
             }
 
             if (e.target.classList.contains('preset-replace')) {
+                const targetIndex = parseInt(e.target.dataset.index, 10);
                 const presetName = e.target.dataset.name;
                 const replaceTitle = t('presets.replaceConfirmTitle') || 'Replace Preset?';
                 const replaceMsg = (t('presets.replaceConfirmMessage') || 'Overwrite "{name}" with current form data?').replace('{name}', presetName);
 
                 const confirmed = await showConfirmModal(replaceTitle, replaceMsg);
                 if (confirmed) {
-                    // Gather form data (Reuse save logic)
-                    const newName = presetNameInput.value || presetName; // Use input name if present, else keep original
-                    const presetClientIdSelect = document.getElementById('presetClientId');
-                    const newPreset = {
-                        name: newName,
-                        type: parseInt(activityTypeSelect.value),
-                        details: detailsInput.value,
-                        detailsUrl: detailsUrlInput?.value || '',
-                        state: stateInput.value,
-                        stateUrl: stateUrlInput?.value || '',
-                        largeImageKey: largeImageInput.value,
-                        largeImageText: largeImageTextInput.value,
-                        largeImageLink: largeImageLinkInput?.value || '',
-                        smallImageKey: smallImageInput.value,
-                        smallImageText: smallImageTextInput.value,
-                        smallImageLink: smallImageLinkInput?.value || '',
-                        button1Label: button1LabelInput.value,
-                        button1Url: button1UrlInput.value,
-                        button2Label: button2LabelInput.value,
-                        button2Url: button2UrlInput.value,
-                        partyCurrent: parseInt(partyCurrentInput?.value) || 0,
-                        partyMax: parseInt(partyMaxInput?.value) || 0,
-                        timestampMode: Array.from(timestampRadios || []).find(r => r.checked)?.value || 'normal',
-                        customTimestamp: customTimestampInput?.value && (Array.from(timestampRadios || []).find(r => r.checked)?.value === 'custom') ? new Date(customTimestampInput.value).getTime() : null,
-                        useEndTimestamp: useEndTimestamp?.checked || false,
-                        useProgressBar: useProgressBarInput?.checked || false,
-                        progressCurrent: progressCurrentInput?.value || '',
-                        progressTotal: progressTotalInput?.value || '',
-                        clientId: presetClientIdSelect ? presetClientIdSelect.value : ''
-                    };
+                    const typedName = (presetNameInput?.value || '').trim();
+                    const newName = typedName || presetName;
+                    const newPreset = collectPresetFromForm(newName);
 
-                    ipcRenderer.send('update-preset', { index: parseInt(e.target.dataset.index), preset: newPreset });
+                    window.currentLoadedPresetName = newPreset.name;
+                    window.currentLoadedPresetIndex = targetIndex;
+                    if (typedName && presetNameInput) presetNameInput.value = '';
+                    ipcRenderer.send('update-preset', { index: targetIndex, preset: newPreset });
+                    saveFormState();
+                    updatePresetSaveUI();
                     showToast('🔄', t('toasts.presetUpdated'), 'success');
                 }
                 return;
             }
 
-            loadPreset(preset);
+            loadPreset(preset, index);
         });
 
         presetList.appendChild(div);
     });
 
+    updatePresetSaveUI();
+
     if (window.ExtensionTabManager && typeof window.ExtensionTabManager.renderMappings === 'function') {
         window.ExtensionTabManager.renderMappings();
+    }
+    if (window.RpcOrchestratorUI && typeof window.RpcOrchestratorUI.render === 'function') {
+        window.RpcOrchestratorUI.render();
     }
 }
 
@@ -2076,8 +2272,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 });
 
-function loadPreset(preset) {
+function loadPreset(preset, index = -1) {
     window.currentLoadedPresetName = preset.name;
+    window.currentLoadedPresetIndex = (typeof index === 'number' && index >= 0)
+        ? index
+        : (Array.isArray(localPresets) ? localPresets.findIndex(p => p && p.name === preset.name) : -1);
+    if (presetNameInput) presetNameInput.value = '';
+
     let actType = preset.type || "0";
     if (actType === "1" || actType === 1) actType = "3";
     activityTypeSelect.value = actType;
@@ -2093,7 +2294,6 @@ function loadPreset(preset) {
     if (smallImageLinkInput) smallImageLinkInput.value = preset.smallImageLink || '';
     button1LabelInput.value = preset.button1Label || '';
     button1UrlInput.value = preset.button1Url || '';
-    button2LabelInput.value = preset.button2Label || '';
     button2LabelInput.value = preset.button2Label || '';
     button2UrlInput.value = preset.button2Url || '';
 
@@ -2121,6 +2321,7 @@ function loadPreset(preset) {
 
     // Restore progress bar settings
     if (useProgressBarInput) useProgressBarInput.checked = preset.useProgressBar || false;
+    if (progressBarGroup) progressBarGroup.style.display = preset.useProgressBar ? 'flex' : 'none';
     if (progressCurrentInput) progressCurrentInput.value = preset.progressCurrent || '';
     if (progressTotalInput) progressTotalInput.value = preset.progressTotal || '';
 
@@ -2154,7 +2355,10 @@ function loadPreset(preset) {
                 }
             } catch (e) { }
         }
-        if (needsUpdate) updatePreview();
+        if (needsUpdate) {
+            updatePreview();
+            updatePresetSaveUI();
+        }
     })();
 
     require('./modules/ui-validator').validateAll();
@@ -2166,6 +2370,7 @@ function loadPreset(preset) {
     } else {
         updatePreview(); // Fallback to just updating preview
     }
+    updatePresetSaveUI();
 }
 
 // --- Checkpoint: Auto-save form state ---
@@ -2238,12 +2443,16 @@ function handlePreviewInput() {
     largeImageInput, largeImageTextInput, largeImageLinkInput,
     smallImageInput, smallImageTextInput, smallImageLinkInput,
     button1LabelInput, button1UrlInput, button2LabelInput, button2UrlInput,
+    partyCurrentInput, partyMaxInput,
     useProgressBarInput, progressCurrentInput, progressTotalInput,
     useEndTimestamp, customTimestampInput
 ].forEach(el => {
     if (!el) return;
     el.addEventListener('input', debouncedSaveFormState);
     el.addEventListener('change', debouncedSaveFormState);
+    // Track unsaved changes against the currently selected preset
+    el.addEventListener('input', updatePresetSaveUI);
+    el.addEventListener('change', updatePresetSaveUI);
     // Also update preview on input (with throttling in Eco Mode)
     el.addEventListener('input', handlePreviewInput);
     el.addEventListener('change', updatePreview);
@@ -2253,7 +2462,25 @@ function handlePreviewInput() {
 const presetClientIdSelect = document.getElementById('presetClientId');
 if (presetClientIdSelect) {
     presetClientIdSelect.addEventListener('change', debouncedSaveFormState);
+    presetClientIdSelect.addEventListener('change', updatePresetSaveUI);
 }
+
+// Keep Save button label/tooltip reactive while typing a preset name
+presetNameInput?.addEventListener('input', updatePresetSaveUI);
+presetNameInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && savePresetBtn) {
+        e.preventDefault();
+        savePresetBtn.click();
+    }
+});
+
+// Deselect active preset without clearing the form
+clearSelectedPresetBtn?.addEventListener('click', () => {
+    window.currentLoadedPresetName = null;
+    window.currentLoadedPresetIndex = -1;
+    saveFormState();
+    updatePresetSaveUI();
+});
 statusToggle?.addEventListener('change', saveFormState);
 ecoModeToggle?.addEventListener('change', (e) => {
     if (e.target.checked) {
@@ -2870,6 +3097,7 @@ timestampRadios.forEach(radio => {
     radio.addEventListener('change', () => {
         customTimestampGroup.style.display = radio.value === 'custom' && radio.checked ? 'block' : 'none';
         debouncedSaveFormState();
+        updatePresetSaveUI();
         updatePreview();
     });
 });
@@ -3102,6 +3330,8 @@ if (smallImageInput) {
 // Reset to Default
 resetBtn?.addEventListener('click', () => {
     window.currentLoadedPresetName = null;
+    window.currentLoadedPresetIndex = -1;
+    if (presetNameInput) presetNameInput.value = '';
     activityTypeSelect.value = "0";
     detailsInput.value = '';
     if (detailsUrlInput) detailsUrlInput.value = '';
@@ -3131,6 +3361,7 @@ resetBtn?.addEventListener('click', () => {
     // Update preview and save form state
     updatePreview();
     saveFormState();
+    updatePresetSaveUI();
 });
 
 // Save Default (if fallback section exists)
@@ -3154,40 +3385,60 @@ if (saveDefaultBtn) {
     });
 }
 
-// Save Preset
-savePresetBtn?.addEventListener('click', () => {
-    const name = presetNameInput.value;
-    if (!name) return;
-    const presetClientIdSelect = document.getElementById('presetClientId');
-    const preset = {
-        name,
-        type: parseInt(activityTypeSelect.value),
-        details: detailsInput.value,
-        detailsUrl: detailsUrlInput?.value || '',
-        state: stateInput.value,
-        stateUrl: stateUrlInput?.value || '',
-        largeImageKey: largeImageInput.value,
-        largeImageText: largeImageTextInput.value,
-        largeImageLink: largeImageLinkInput?.value || '',
-        smallImageKey: smallImageInput.value,
-        smallImageText: smallImageTextInput.value,
-        smallImageLink: smallImageLinkInput?.value || '',
-        button1Label: button1LabelInput.value,
-        button1Url: button1UrlInput.value,
-        button2Label: button2LabelInput.value,
-        button2Url: button2UrlInput.value,
-        partyCurrent: parseInt(partyCurrentInput?.value) || 0,
-        partyMax: parseInt(partyMaxInput?.value) || 0,
-        timestampMode: Array.from(timestampRadios || []).find(r => r.checked)?.value || 'normal',
-        customTimestamp: customTimestampInput?.value && (Array.from(timestampRadios || []).find(r => r.checked)?.value === 'custom') ? new Date(customTimestampInput.value).getTime() : null,
-        useEndTimestamp: useEndTimestamp?.checked || false,
-        useProgressBar: useProgressBarInput?.checked || false,
-        progressCurrent: progressCurrentInput?.value || '',
-        progressTotal: progressTotalInput?.value || '',
-        clientId: presetClientIdSelect ? presetClientIdSelect.value : '' // Per-preset Client ID
-    };
-    ipcRenderer.send('save-preset', preset);
-    presetNameInput.value = '';
+// Save Preset (in-place update when a preset is selected and name is empty/unchanged)
+savePresetBtn?.addEventListener('click', async () => {
+    const typedName = (presetNameInput?.value || '').trim();
+    const selectedIdx = getSelectedLocalPresetIndex();
+
+    // Case 1: Selected preset & empty (or same) name -> update in place immediately
+    if (selectedIdx >= 0 && (!typedName || typedName === localPresets[selectedIdx].name)) {
+        const updatedPreset = collectPresetFromForm(localPresets[selectedIdx].name);
+        ipcRenderer.send('update-preset', { index: selectedIdx, preset: updatedPreset });
+        if (presetNameInput) presetNameInput.value = '';
+        showToast('💾', (t('presets.updatedNamed') || 'Preset "{name}" updated!').replace('{name}', updatedPreset.name), 'success');
+        flashSavePresetButton();
+        return;
+    }
+
+    // Case 2: No name typed & no preset selected -> warn user
+    if (!typedName && selectedIdx < 0) {
+        showToast('⚠️', t('presets.enterNameWarning') || 'Enter a preset name or select an existing preset.', 'warning');
+        presetNameInput?.focus();
+        return;
+    }
+
+    // Case 3: Typed name matches another existing preset -> confirm overwrite
+    const existingIdx = Array.isArray(localPresets)
+        ? localPresets.findIndex(p => p && p.name === typedName)
+        : -1;
+    if (existingIdx >= 0) {
+        const targetName = localPresets[existingIdx].name;
+        const confirmed = await showConfirmModal(
+            t('presets.replaceConfirmTitle') || 'Replace Preset?',
+            (t('presets.replaceConfirmMessage') || 'Overwrite "{name}" with current form data?').replace('{name}', targetName)
+        );
+        if (confirmed) {
+            const updatedPreset = collectPresetFromForm(targetName);
+            window.currentLoadedPresetName = updatedPreset.name;
+            window.currentLoadedPresetIndex = existingIdx;
+            ipcRenderer.send('update-preset', { index: existingIdx, preset: updatedPreset });
+            if (presetNameInput) presetNameInput.value = '';
+            saveFormState();
+            showToast('💾', (t('presets.updatedNamed') || 'Preset "{name}" updated!').replace('{name}', updatedPreset.name), 'success');
+            flashSavePresetButton();
+        }
+        return;
+    }
+
+    // Case 4: New preset name -> create new preset & select it
+    const newPreset = collectPresetFromForm(typedName);
+    window.currentLoadedPresetName = typedName;
+    window.currentLoadedPresetIndex = Array.isArray(localPresets) ? localPresets.length : 0;
+    ipcRenderer.send('save-preset', newPreset);
+    if (presetNameInput) presetNameInput.value = '';
+    saveFormState();
+    showToast('💾', (t('presets.savedNamed') || 'Preset "{name}" saved!').replace('{name}', typedName), 'success');
+    flashSavePresetButton();
 });
 
 // Export Presets
@@ -3558,6 +3809,10 @@ function updateUILanguage() {
         if (el && text) el.textContent = text;
     }
 
+    if (typeof updatePresetSaveUI === 'function') {
+        updatePresetSaveUI();
+    }
+
     // Activity type options
     const activityOptions = document.querySelectorAll('#activityType option');
     activityOptions.forEach(opt => {
@@ -3757,6 +4012,10 @@ function updateUILanguage() {
     if (typeof PluginsTabManager !== 'undefined') {
         PluginsTabManager.checkBD();
         PluginsTabManager.loadPlugins(false, true);
+        if (PluginsTabManager.loaderEnv) {
+            PluginsTabManager._applyLoaderEnvironment(PluginsTabManager.loaderEnv, false);
+        }
+        PluginsTabManager.renderSunbirdCatalog();
     }
 }
 
@@ -4729,8 +4988,18 @@ var PluginsTabManager = {
         }
     },
 
+    activeLoaderTab: 'betterdiscord',
+    loaderEnv: null,
+    _lastDetectedActiveType: null,
+
     async init() {
+        this._initLoaderSwitcher();
+        if (this.loaderEnv?.phoenixPreviewEnabled && this.loaderEnv?.supportedLoader) {
+            this.switchLoaderTab(this.loaderEnv.supportedLoader);
+        }
+        await this.refreshLoaderEnvironment(true);
         this.updateConnectionStatus();
+        this.renderSunbirdCatalog();
 
         if (this.initialized) return;
 
@@ -5002,6 +5271,811 @@ var PluginsTabManager = {
         // Status is now pushed from main process
         await this.loadPlugins();
         this.startAutoRefresh();
+    },
+
+    _initLoaderSwitcher() {
+        if (this._loaderSwitcherInitialized) return;
+        this._loaderSwitcherInitialized = true;
+
+        const bdTab = document.getElementById('loader-tab-betterdiscord');
+        const sbTab = document.getElementById('loader-tab-sunbird');
+        const refreshEnvBtn = document.getElementById('loader-env-refresh-btn');
+        const bdJumpBtn = document.getElementById('bd-jump-to-supported-btn');
+        const sbJumpBtn = document.getElementById('sb-jump-to-supported-btn');
+        const sbInstallBtn = document.getElementById('sb-install-btn');
+        const sbUninstallBtn = document.getElementById('sb-uninstall-btn');
+        const sbDownloadBtn = document.getElementById('sb-download-btn');
+        const sbLaunchBtn = document.getElementById('sb-launch-btn');
+        const sbOpenFolderBtn = document.getElementById('sb-open-folder-btn');
+        const sbRefreshBtn = document.getElementById('sb-refresh-btn');
+
+        if (bdTab) bdTab.addEventListener('click', () => this.switchLoaderTab('betterdiscord'));
+        if (sbTab) sbTab.addEventListener('click', () => this.switchLoaderTab('sunbird'));
+
+        if (bdJumpBtn) bdJumpBtn.addEventListener('click', () => {
+            const target = this.loaderEnv?.supportedLoader || 'sunbird';
+            this.switchLoaderTab(target);
+        });
+        if (sbJumpBtn) sbJumpBtn.addEventListener('click', () => {
+            const target = this.loaderEnv?.supportedLoader || 'betterdiscord';
+            this.switchLoaderTab(target);
+        });
+
+        const handleEnvRefresh = async (btn) => {
+            if (btn) btn.disabled = true;
+            try {
+                await this.refreshLoaderEnvironment(true, true);
+                await this.checkSunbirdLatestRelease(true);
+                this.checkBD();
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        if (refreshEnvBtn) refreshEnvBtn.addEventListener('click', () => handleEnvRefresh(refreshEnvBtn));
+        if (sbRefreshBtn) sbRefreshBtn.addEventListener('click', () => handleEnvRefresh(sbRefreshBtn));
+
+        if (sbInstallBtn) {
+            sbInstallBtn.addEventListener('click', async () => {
+                if (this.loaderEnv?.supportedLoader !== 'sunbird') return;
+                const labelEl = document.getElementById('sb-install-btn-label');
+                const prevText = labelEl ? labelEl.textContent : '';
+                sbInstallBtn.disabled = true;
+                if (labelEl) {
+                    labelEl.removeAttribute('data-i18n');
+                    labelEl.textContent = t('loaderUI.sbInstallingBtn') || 'Baixando e verificando...';
+                }
+                try {
+                    const res = await ipcRenderer.invoke('sunbird:install');
+                    if (res && res.success) {
+                        const msg = (t('loaderUI.sbInstallSuccess') || 'Sunbird {version} verificado (SHA-256) e iniciado!')
+                            .replace('{version}', res.tagName || res.version || '');
+                        showToast('✅', msg, 'success');
+                        setTimeout(() => this.refreshLoaderEnvironment(false, true), 4000);
+                    } else {
+                        showToast('❌', res?.error || (t('loaderUI.sbInstallError') || 'Falha ao instalar o Sunbird.'), 'error');
+                    }
+                } catch (e) {
+                    showToast('❌', e?.message || 'Erro ao instalar Sunbird.', 'error');
+                } finally {
+                    if (labelEl && prevText) labelEl.textContent = prevText;
+                    this._applyLoaderEnvironment(this.loaderEnv, false);
+                }
+            });
+        }
+
+        if (sbUninstallBtn) {
+            sbUninstallBtn.addEventListener('click', async () => {
+                if (this.loaderEnv?.supportedLoader !== 'sunbird') return;
+                if (!confirm(t('loaderUI.sbUninstallConfirm') || 'Desinstalar o Sunbird? Seu Discord/Phoenix não será afetado.')) {
+                    return;
+                }
+                sbUninstallBtn.disabled = true;
+                try {
+                    const res = await ipcRenderer.invoke('sunbird:uninstall');
+                    if (res && res.success && !res.stillInstalled) {
+                        showToast('🗑️', t('loaderUI.sbUninstallSuccess') || 'Sunbird desinstalado com sucesso.', 'success');
+                    } else if (res && res.success) {
+                        showToast('ℹ️', t('loaderUI.sbUninstallPending') || 'Desinstalação solicitada. Feche o Sunbird se ainda estiver aberto.', 'info');
+                    } else {
+                        showToast('❌', res?.error || 'Falha ao desinstalar o Sunbird.', 'error');
+                    }
+                } catch (e) {
+                    showToast('❌', e?.message || 'Erro ao desinstalar Sunbird.', 'error');
+                } finally {
+                    await this.refreshLoaderEnvironment(false, true);
+                }
+            });
+        }
+
+        if (sbDownloadBtn) {
+            sbDownloadBtn.addEventListener('click', () => {
+                shell.openExternal('https://sunbird.tools/');
+            });
+        }
+
+        if (sbLaunchBtn) {
+            sbLaunchBtn.addEventListener('click', async () => {
+                if (this.loaderEnv?.supportedLoader !== 'sunbird') return;
+                sbLaunchBtn.disabled = true;
+                try {
+                    const res = await ipcRenderer.invoke('sunbird:launch');
+                    if (res && res.success) {
+                        showToast('🚀', t('loaderUI.sbLaunchedToast') || 'Sunbird iniciado!', 'success');
+                    } else {
+                        showToast('❌', res?.error || 'Falha ao iniciar o Sunbird.', 'error');
+                    }
+                } catch (e) {
+                    showToast('❌', e.message, 'error');
+                } finally {
+                    this._applyLoaderEnvironment(this.loaderEnv, false);
+                }
+            });
+        }
+
+        if (sbOpenFolderBtn) {
+            sbOpenFolderBtn.addEventListener('click', async () => {
+                if (this.loaderEnv?.supportedLoader !== 'sunbird') return;
+                const res = await ipcRenderer.invoke('sunbird:open-folder');
+                if (!res?.success) {
+                    showToast('❌', res?.error || 'Pasta do Sunbird não encontrada.', 'error');
+                }
+            });
+        }
+    },
+
+    switchLoaderTab(loader) {
+        if (loader !== 'betterdiscord' && loader !== 'sunbird') return;
+        if (!this.loaderEnv?.phoenixPreviewEnabled && loader === 'sunbird') {
+            loader = 'betterdiscord';
+        }
+        this.activeLoaderTab = loader;
+
+        const bdTab = document.getElementById('loader-tab-betterdiscord');
+        const sbTab = document.getElementById('loader-tab-sunbird');
+        const bdPanel = document.getElementById('loader-panel-betterdiscord');
+        const sbPanel = document.getElementById('loader-panel-sunbird');
+
+        if (bdTab) {
+            bdTab.classList.toggle('active', loader === 'betterdiscord');
+            bdTab.setAttribute('aria-selected', loader === 'betterdiscord' ? 'true' : 'false');
+        }
+        if (sbTab) {
+            sbTab.classList.toggle('active', loader === 'sunbird');
+            sbTab.setAttribute('aria-selected', loader === 'sunbird' ? 'true' : 'false');
+        }
+        if (bdPanel) {
+            bdPanel.classList.toggle('active', loader === 'betterdiscord');
+            bdPanel.style.display = loader === 'betterdiscord' ? 'block' : 'none';
+        }
+        if (sbPanel) {
+            sbPanel.classList.toggle('active', loader === 'sunbird');
+            sbPanel.style.display = loader === 'sunbird' ? 'block' : 'none';
+        }
+
+        if (loader === 'sunbird') {
+            this.renderSunbirdCatalog();
+            this.checkSunbirdLatestRelease(false);
+        }
+    },
+
+    _sunbirdLatestRelease: null,
+
+    async checkSunbirdLatestRelease(forceRefresh = false) {
+        if (!this.loaderEnv?.phoenixPreviewEnabled) return null;
+        try {
+            const res = await ipcRenderer.invoke('sunbird:check-update', !!forceRefresh);
+            if (res && res.success) {
+                this._sunbirdLatestRelease = res;
+                this._updateSunbirdReleaseChips();
+            }
+        } catch {
+            // Non-blocking release metadata check
+        }
+    },
+
+    _updateSunbirdReleaseChips() {
+        const rel = this._sunbirdLatestRelease;
+        const releaseRow = document.getElementById('sb-release-info-row');
+        const remoteTagChip = document.getElementById('sb-remote-tag-chip');
+        const latestVerChip = document.getElementById('sb-latest-version-chip');
+        const pathInfo = document.getElementById('sb-path-info');
+        const installed = !!this.loaderEnv?.sunbird?.installed;
+
+        if (!rel || !rel.latestTag) {
+            if (releaseRow) releaseRow.style.display = 'none';
+            if (latestVerChip) latestVerChip.style.display = 'none';
+            return;
+        }
+
+        if (installed && pathInfo && pathInfo.style.display !== 'none') {
+            if (releaseRow) releaseRow.style.display = 'none';
+            if (latestVerChip) {
+                latestVerChip.style.display = 'inline-flex';
+                latestVerChip.textContent = `${t('loaderUI.sbLatestLabel') || 'Mais recente'}: ${rel.latestTag}`;
+            }
+        } else {
+            if (latestVerChip) latestVerChip.style.display = 'none';
+            if (releaseRow && remoteTagChip) {
+                releaseRow.style.display = 'flex';
+                remoteTagChip.textContent = `${rel.latestTag} • ${rel.assetName}`;
+            }
+        }
+    },
+
+    async refreshLoaderEnvironment(autoSelect = false, forceRefresh = false) {
+        try {
+            const env = await ipcRenderer.invoke('loader:get-environment', forceRefresh);
+            if (env) {
+                this._applyLoaderEnvironment(env, autoSelect);
+            } else {
+                this._showLoaderDetectionError('Resposta vazia do processo principal.');
+            }
+        } catch (e) {
+            console.error('[LoaderEnv] Failed to detect Discord environment:', e);
+            this._showLoaderDetectionError(e?.message || 'Falha na detecção do cliente Discord.');
+        }
+    },
+
+    _showLoaderDetectionError(reason) {
+        const envBar = document.getElementById('discord-env-bar');
+        const envIcon = document.getElementById('discord-env-icon');
+        const envBadge = document.getElementById('discord-env-badge');
+        const envMeta = document.getElementById('discord-env-meta');
+        if (envBar) {
+            envBar.classList.remove('env-checking', 'env-legacy', 'env-phoenix');
+            envBar.classList.add('env-unknown');
+        }
+        if (envIcon) envIcon.textContent = '⚠️';
+        if (envBadge) {
+            envBadge.removeAttribute('data-i18n');
+            envBadge.textContent = t('loaderUI.envUnknown') || 'Nenhum cliente detectado';
+        }
+        if (envMeta) {
+            envMeta.removeAttribute('data-i18n');
+            envMeta.textContent = `${reason} (${t('loaderUI.redetect') || 'Re-detectar'})`;
+        }
+    },
+
+    _setPanelLockState(areaEl, isLocked) {
+        if (!areaEl) return;
+        areaEl.classList.toggle('loader-panel-locked', isLocked);
+        areaEl.setAttribute('aria-disabled', isLocked ? 'true' : 'false');
+        if (isLocked) {
+            areaEl.setAttribute('inert', '');
+        } else {
+            areaEl.removeAttribute('inert');
+        }
+    },
+
+    _applyLoaderEnvironment(env, autoSelect = false) {
+        if (!env) return;
+        const previousType = this._lastDetectedActiveType;
+        this.loaderEnv = env;
+        this._lastDetectedActiveType = env.activeType;
+
+        const previewEnabled = !!env.phoenixPreviewEnabled;
+        const switcherShell = document.getElementById('loader-switcher-shell');
+        const bdPanel = document.getElementById('loader-panel-betterdiscord');
+        const sbPanel = document.getElementById('loader-panel-sunbird');
+        const bdLockBanner = document.getElementById('bd-loader-locked-banner');
+        const bdArea = document.getElementById('bd-loader-interactive-area');
+
+        if (switcherShell) {
+            switcherShell.style.display = previewEnabled ? '' : 'none';
+        }
+
+        if (!previewEnabled) {
+            if (sbPanel) {
+                sbPanel.classList.remove('active');
+                sbPanel.style.display = 'none';
+            }
+            if (bdLockBanner) {
+                bdLockBanner.style.display = 'none';
+            }
+            if (bdPanel) {
+                bdPanel.classList.add('active');
+                bdPanel.style.display = 'block';
+            }
+            this._setPanelLockState(bdArea, false);
+            this.activeLoaderTab = 'betterdiscord';
+            return;
+        }
+
+        const envBar = document.getElementById('discord-env-bar');
+        const envIcon = document.getElementById('discord-env-icon');
+        const envBadge = document.getElementById('discord-env-badge');
+        const envFlavor = document.getElementById('discord-env-flavor');
+        const envMeta = document.getElementById('discord-env-meta');
+        const dualPill = document.getElementById('discord-env-dual-pill');
+
+        const bdTab = document.getElementById('loader-tab-betterdiscord');
+        const sbTab = document.getElementById('loader-tab-sunbird');
+        const bdPill = document.getElementById('loader-tab-bd-pill');
+        const sbPill = document.getElementById('loader-tab-sb-pill');
+
+        const bdLockTitle = document.getElementById('bd-loader-locked-title');
+        const bdLockDesc = document.getElementById('bd-loader-locked-desc');
+        const bdJumpBtn = document.getElementById('bd-jump-to-supported-btn');
+
+        const sbLockBanner = document.getElementById('sb-loader-locked-banner');
+        const sbLockTitle = document.getElementById('sb-loader-locked-title');
+        const sbLockDesc = document.getElementById('sb-loader-locked-desc');
+        const sbJumpBtn = document.getElementById('sb-jump-to-supported-btn');
+        const sbArea = document.getElementById('sb-loader-interactive-area');
+
+        const isLegacy = env.activeType === 'legacy';
+        const isPhoenix = env.activeType === 'phoenix';
+        const bdSupported = env.supportedLoader === 'betterdiscord';
+        const sbSupported = env.supportedLoader === 'sunbird';
+
+        // Environment Header Bar
+        if (envBar) {
+            envBar.classList.remove('env-checking', 'env-legacy', 'env-phoenix', 'env-unknown');
+            envBar.classList.add(isPhoenix ? 'env-phoenix' : isLegacy ? 'env-legacy' : 'env-unknown');
+        }
+        if (envIcon) {
+            envIcon.textContent = isPhoenix ? '🔥' : isLegacy ? '🖥️' : '❓';
+        }
+        if (envBadge) {
+            // Remove data-i18n so global applyTranslations() calls cannot reset this dynamic state back to "Verificando..."
+            envBadge.removeAttribute('data-i18n');
+            if (isPhoenix) {
+                envBadge.textContent = t('loaderUI.envPhoenix') || 'Project Phoenix (Rust)';
+            } else if (isLegacy) {
+                envBadge.textContent = t('loaderUI.envLegacy') || 'Discord Legado (Electron)';
+            } else {
+                envBadge.textContent = t('loaderUI.envUnknown') || 'Nenhum cliente detectado';
+            }
+        }
+        if (envFlavor) {
+            if (env.flavor) {
+                envFlavor.style.display = 'inline-flex';
+                envFlavor.textContent = env.flavor;
+            } else {
+                envFlavor.style.display = 'none';
+            }
+        }
+        if (envMeta) {
+            envMeta.removeAttribute('data-i18n');
+            const sourceMap = {
+                'process': t('loaderUI.sourceProcess') || 'processo ativo',
+                'solari-manager': t('loaderUI.sourceSM') || 'SolariManager ativo',
+                'launcher_settings.toml': 'launcher_settings.toml',
+                'phoenix-dir-only': t('loaderUI.sourceFolder') || 'pasta instalada',
+                'phoenix-dir': t('loaderUI.sourceFolder') || 'pasta instalada',
+                'app-dir': t('loaderUI.sourceFolder') || 'pasta instalada',
+                'none': ''
+            };
+            const sourceLabel = sourceMap[env.detectionSource] || env.detectionSource || '';
+            if (isPhoenix) {
+                envMeta.textContent = (t('loaderUI.envPhoenixMeta') || 'Apenas o loader Sunbird está disponível. Fonte: {source}.').replace('{source}', sourceLabel);
+            } else if (isLegacy) {
+                envMeta.textContent = (t('loaderUI.envLegacyMeta') || 'Apenas o loader BetterDiscord está disponível. Fonte: {source}.').replace('{source}', sourceLabel);
+            } else {
+                envMeta.textContent = t('loaderUI.envUnknownMeta') || 'Instale ou abra o Discord (Legado ou Phoenix) e clique em Re-detectar.';
+            }
+        }
+        if (dualPill) {
+            dualPill.style.display = (env.hasLegacyInstalled && env.hasPhoenixInstalled) ? 'inline-flex' : 'none';
+        }
+
+        // Sub-tab pills & locked classes
+        if (bdTab) bdTab.classList.toggle('is-locked', !bdSupported);
+        if (sbTab) sbTab.classList.toggle('is-locked', !sbSupported);
+
+        if (bdPill) {
+            bdPill.removeAttribute('data-i18n');
+            bdPill.className = `loader-tab-pill ${bdSupported ? 'pill-supported' : 'pill-locked'}`;
+            bdPill.textContent = bdSupported
+                ? (t('loaderUI.supported') || 'Suportado')
+                : `🔒 ${t('loaderUI.locked') || 'Bloqueado'}`;
+        }
+        if (sbPill) {
+            sbPill.removeAttribute('data-i18n');
+            sbPill.className = `loader-tab-pill ${sbSupported ? 'pill-supported' : 'pill-locked'}`;
+            sbPill.textContent = sbSupported
+                ? (t('loaderUI.supported') || 'Suportado')
+                : `🔒 ${t('loaderUI.locked') || 'Bloqueado'}`;
+        }
+
+        // Lock panels strictly so unsupported loader cannot be used
+        this._setPanelLockState(bdArea, !bdSupported);
+        this._setPanelLockState(sbArea, !sbSupported);
+
+        if (bdLockBanner) {
+            bdLockBanner.style.display = bdSupported ? 'none' : 'flex';
+            if (!bdSupported) {
+                if (isPhoenix) {
+                    if (bdLockTitle) {
+                        bdLockTitle.removeAttribute('data-i18n');
+                        bdLockTitle.textContent = t('loaderUI.bdLockedTitle') || 'BetterDiscord bloqueado para o Discord atual';
+                    }
+                    if (bdLockDesc) {
+                        bdLockDesc.removeAttribute('data-i18n');
+                        bdLockDesc.textContent = t('loaderUI.bdLockedDesc') || 'O Solari detectou que seu Discord está no Project Phoenix (Rust). O BetterDiscord funciona apenas no Discord Legado (Electron).';
+                    }
+                    if (bdJumpBtn) bdJumpBtn.style.display = 'inline-flex';
+                } else {
+                    if (bdLockTitle) {
+                        bdLockTitle.removeAttribute('data-i18n');
+                        bdLockTitle.textContent = t('loaderUI.noDiscordTitle') || 'Nenhum cliente Discord detectado';
+                    }
+                    if (bdLockDesc) {
+                        bdLockDesc.removeAttribute('data-i18n');
+                        bdLockDesc.textContent = t('loaderUI.noDiscordDesc') || 'Instale ou abra o Discord Legado ou Project Phoenix para liberar o loader compatível.';
+                    }
+                    if (bdJumpBtn) bdJumpBtn.style.display = 'none';
+                }
+            }
+        }
+
+        if (sbLockBanner) {
+            sbLockBanner.style.display = sbSupported ? 'none' : 'flex';
+            if (!sbSupported) {
+                if (isLegacy) {
+                    if (sbLockTitle) {
+                        sbLockTitle.removeAttribute('data-i18n');
+                        sbLockTitle.textContent = t('loaderUI.sbLockedTitle') || 'Sunbird bloqueado para o Discord atual';
+                    }
+                    if (sbLockDesc) {
+                        sbLockDesc.removeAttribute('data-i18n');
+                        sbLockDesc.textContent = t('loaderUI.sbLockedDesc') || 'O Solari detectou que você está no Discord Legado (Electron). O Sunbird funciona apenas no Discord Project Phoenix (Rust).';
+                    }
+                    if (sbJumpBtn) sbJumpBtn.style.display = 'inline-flex';
+                } else {
+                    if (sbLockTitle) {
+                        sbLockTitle.removeAttribute('data-i18n');
+                        sbLockTitle.textContent = t('loaderUI.noDiscordTitle') || 'Nenhum cliente Discord detectado';
+                    }
+                    if (sbLockDesc) {
+                        sbLockDesc.removeAttribute('data-i18n');
+                        sbLockDesc.textContent = t('loaderUI.noDiscordDesc') || 'Instale ou abra o Discord Legado ou Project Phoenix para liberar o loader compatível.';
+                    }
+                    if (sbJumpBtn) sbJumpBtn.style.display = 'none';
+                }
+            }
+        }
+
+        // Update Sunbird Hero Card status & actions
+        const sbDot = document.getElementById('sb-status-dot');
+        const sbText = document.getElementById('sb-status-text');
+        const sbPathInfo = document.getElementById('sb-path-info');
+        const sbPathChip = document.getElementById('sb-install-path-chip');
+        const sbVerChip = document.getElementById('sb-version-chip');
+        const sbInstallBtn = document.getElementById('sb-install-btn');
+        const sbInstallLabel = document.getElementById('sb-install-btn-label');
+        const sbUninstallBtn = document.getElementById('sb-uninstall-btn');
+        const sbLaunchBtn = document.getElementById('sb-launch-btn');
+        const sbOpenFolderBtn = document.getElementById('sb-open-folder-btn');
+        const sbDownloadBtn = document.getElementById('sb-download-btn');
+        const sbRefreshBtn = document.getElementById('sb-refresh-btn');
+
+        const sbInfo = env.sunbird || {};
+        if (sbDot && sbText) {
+            sbText.removeAttribute('data-i18n');
+            sbDot.classList.toggle('active', !!(sbInfo.bridgeConnected || sbInfo.installed));
+            sbDot.classList.toggle('is-running', !!sbInfo.running && !sbInfo.installed && !sbInfo.bridgeConnected);
+            if (sbInfo.bridgeConnected) {
+                sbText.textContent = t('loaderUI.sbConnected') || 'Conectado';
+            } else if (sbInfo.running) {
+                sbText.textContent = t('loaderUI.sbRunning') || 'Em execução';
+            } else if (sbInfo.installed) {
+                sbText.textContent = t('loaderUI.sbInstalled') || 'Instalado';
+            } else {
+                sbText.textContent = t('loaderUI.sbNotInstalled') || 'Não instalado';
+            }
+        }
+
+        // Update HTTP Bridge Card live status
+        const bridgeCard = document.getElementById('sb-bridge-card');
+        const bridgeTitle = document.getElementById('sb-bridge-title');
+        const bridgePill = document.getElementById('sb-bridge-pill');
+        const bridgeDesc = document.getElementById('sb-bridge-desc');
+        const bridgePort = sbInfo.bridgePort || 6464;
+        if (bridgeCard) {
+            bridgeCard.classList.toggle('is-online', !!sbInfo.bridgeActive);
+            bridgeCard.classList.toggle('is-offline', !sbInfo.bridgeActive);
+        }
+        if (bridgeTitle) {
+            bridgeTitle.removeAttribute('data-i18n');
+            bridgeTitle.textContent = `Solari HTTP Bridge (127.0.0.1:${bridgePort})`;
+        }
+        if (bridgePill) {
+            bridgePill.removeAttribute('data-i18n');
+            const connectedCount = Array.isArray(sbInfo.connectedPlugins) ? sbInfo.connectedPlugins.length : (sbInfo.bridgeConnected ? 1 : 0);
+            if (connectedCount > 0) {
+                bridgePill.textContent = (t('loaderUI.sbBridgeConnectedCount') || '{count} plugin(s) conectado(s)').replace('{count}', connectedCount);
+            } else if (sbInfo.bridgeActive) {
+                bridgePill.textContent = t('loaderUI.sbBridgeOnline') || 'Online';
+            } else {
+                bridgePill.textContent = t('loaderUI.sbBridgeOffline') || 'Iniciando...';
+            }
+        }
+        if (bridgeDesc) {
+            bridgeDesc.removeAttribute('data-i18n');
+            bridgeDesc.textContent = sbInfo.bridgeConnected
+                ? (t('loaderUI.sbBridgeConnectedDesc') || 'Ponte HTTP ativa e recebendo heartbeats do SolariManager no Discord Phoenix!')
+                : (t('loaderUI.sbBridgeDesc') || 'Bridge HTTP local ativa na mesma porta do WebSocket (sem quebrar o BetterDiscord). No Sunbird, instale os plugins de plugins/sunbird/ via Configurações → Plugins → Install from file.');
+        }
+        if (sbPathInfo && sbPathChip) {
+            if (sbInfo.installed && sbInfo.path) {
+                sbPathInfo.style.display = 'flex';
+                sbPathChip.textContent = sbInfo.path;
+                if (sbVerChip) {
+                    if (sbInfo.version) {
+                        sbVerChip.style.display = 'inline-flex';
+                        sbVerChip.textContent = `v${sbInfo.version}`;
+                    } else {
+                        sbVerChip.style.display = 'none';
+                    }
+                }
+            } else {
+                sbPathInfo.style.display = 'none';
+            }
+        }
+
+        if (sbInstallLabel) {
+            sbInstallLabel.removeAttribute('data-i18n');
+            sbInstallLabel.textContent = sbInfo.installed
+                ? (t('loaderUI.sbReinstallBtn') || 'Atualizar / Reinstalar')
+                : (t('loaderUI.sbAutoInstallBtn') || 'Instalar Automático');
+        }
+        if (sbInstallBtn) sbInstallBtn.disabled = !sbSupported;
+        if (sbDownloadBtn) sbDownloadBtn.disabled = !sbSupported;
+        if (sbRefreshBtn) sbRefreshBtn.disabled = !sbSupported;
+        if (sbLaunchBtn) sbLaunchBtn.disabled = !(sbSupported && sbInfo.installed && sbInfo.exePath);
+        if (sbOpenFolderBtn) sbOpenFolderBtn.disabled = !(sbSupported && sbInfo.installed);
+        if (sbUninstallBtn) {
+            sbUninstallBtn.style.display = sbInfo.installed ? 'inline-flex' : 'none';
+            sbUninstallBtn.disabled = !(sbSupported && sbInfo.installed && sbInfo.exePath);
+        }
+
+        this._updateSunbirdReleaseChips();
+        this.renderSunbirdCatalog();
+        if (sbSupported && !this._sunbirdLatestRelease) {
+            this.checkSunbirdLatestRelease(false);
+        }
+
+        // Auto-select supported loader on first detection or when active Discord type changes
+        if (env.supportedLoader && (autoSelect || (previousType !== null && previousType !== env.activeType))) {
+            this.switchLoaderTab(env.supportedLoader);
+        }
+    },
+
+    renderSunbirdCatalog() {
+        const gridEl = document.getElementById('sb-plugins-grid');
+        if (!gridEl) return;
+
+        const connectedList = Array.isArray(this.loaderEnv?.sunbird?.connectedPlugins)
+            ? this.loaderEnv.sunbird.connectedPlugins
+            : [];
+        const connectedById = {};
+        for (const p of connectedList) {
+            if (p && p.id) connectedById[p.id.toLowerCase()] = p;
+        }
+        const availableFiles = Array.isArray(this.loaderEnv?.sunbird?.availablePlugins)
+            ? new Set(this.loaderEnv.sunbird.availablePlugins)
+            : null;
+        const installedMap = (this.loaderEnv?.sunbird?.installedPlugins && typeof this.loaderEnv.sunbird.installedPlugins === 'object')
+            ? this.loaderEnv.sunbird.installedPlugins
+            : {};
+        const canAutoInstall = !!this.loaderEnv?.sunbird?.pluginsDir;
+
+        const items = [
+            {
+                id: 'solari-manager',
+                fileName: 'solari-manager.js',
+                version: '1.1.0',
+                icon: '🧩',
+                name: 'SolariManager',
+                isSupported: true,
+                desc: t('loaderUI.sbPluginManagerDesc') || 'Heartbeat e sincronização de estado entre o Sunbird e o Solari App via HTTP local.',
+                perms: ['http', '/solari']
+            },
+            {
+                id: 'smart-afk',
+                fileName: 'smart-afk.js',
+                version: '1.0.0',
+                icon: '🌙',
+                name: 'SmartAFKDetector',
+                isSupported: true,
+                desc: t('loaderUI.sbPluginAfkDesc') || 'Detecta inatividade e atualiza sua presença via Gateway/REST no Phoenix.',
+                perms: ['gateway', 'discord', 'http', 'gateway-send', '/afk']
+            },
+            {
+                id: 'spotify-sync',
+                fileName: 'spotify-sync.js',
+                version: '2.0.0',
+                icon: '🎵',
+                name: 'SpotifySync',
+                isSupported: true,
+                desc: t('loaderUI.sbPluginSpotifyDesc') || 'Card nativo via phoenix.ui.addUserPanel() com controles de reprodução e sync Spotify.',
+                perms: ['http', 'discord', '/spotify']
+            },
+            {
+                id: 'solari-message-tools',
+                fileName: 'solari-message-tools.js',
+                version: '1.0.0',
+                icon: '🛠️',
+                name: 'SolariMessageTools',
+                isSupported: true,
+                desc: t('loaderUI.sbPluginMsgDesc') || 'Ações rápidas em mensagens (addMessageAction), tradução e anti-typing via onRequest.',
+                perms: ['gateway', 'discord', 'http', 'messages']
+            },
+            {
+                id: 'solari-notes',
+                fileName: 'solari-notes.js',
+                version: '1.0.1',
+                icon: '📝',
+                name: 'SolariNotes',
+                isSupported: true,
+                desc: t('loaderUI.sbPluginNotesDesc') || 'Atalho no Phoenix que abre as notas diretamente em janela/overlay do Solari App.',
+                perms: ['http', '/nota']
+            },
+            {
+                id: 'solari-player',
+                fileName: null,
+                version: null,
+                icon: '🎬',
+                name: 'SolariPlayer',
+                isSupported: false,
+                desc: t('loaderUI.sbPluginPlayerDesc') || 'Depende de elementos HTML <video> e DOM do Electron; sem equivalente direto no GPUI.',
+                perms: ['DOM / Electron'],
+                btnLabel: t('loaderUI.btnLegacyOnly') || 'Indisponível no Phoenix'
+            },
+            {
+                id: 'solari-motion',
+                fileName: null,
+                version: null,
+                icon: '✨',
+                name: 'SolariMotion',
+                isSupported: false,
+                desc: t('loaderUI.sbPluginMotionDesc') || 'Baseado em CSS/keyframes e DOM web; indisponível no renderizador nativo GPUI.',
+                perms: ['CSS / DOM'],
+                btnLabel: t('loaderUI.btnLegacyOnly') || 'Indisponível no Phoenix'
+            }
+        ];
+
+        gridEl.innerHTML = items.map(item => {
+            const live = item.id ? connectedById[item.id] : null;
+            const existsOnDisk = !availableFiles || !item.fileName || availableFiles.has(item.fileName);
+            const installState = item.fileName ? (installedMap[item.fileName] || null) : null;
+            const isInstalled = !!installState?.installed;
+            const isUpToDate = !!installState?.upToDate;
+            const isDisabledInSb = !!installState?.disabledInSunbird;
+            let statusClass = 'status-legacy';
+            let statusLabel = t('loaderUI.statusLegacyOnly') || 'Somente Legado';
+
+            if (item.isSupported) {
+                if (live) {
+                    statusClass = 'status-connected';
+                    statusLabel = `● ${t('loaderUI.sbConnected') || 'Conectado'} v${live.version || item.version}`;
+                } else if (isInstalled && !isUpToDate) {
+                    statusClass = 'status-update';
+                    statusLabel = `↻ ${t('loaderUI.sbPluginUpdateBadge') || 'Atualização'} • v${item.version}`;
+                } else if (isInstalled && isDisabledInSb) {
+                    statusClass = 'status-update';
+                    statusLabel = `${t('loaderUI.sbPluginDisabledBadge') || 'Desativado no Sunbird'}`;
+                } else if (isInstalled) {
+                    statusClass = 'status-installed';
+                    statusLabel = `✓ ${t('loaderUI.sbPluginInstalledBadge') || 'Instalado'} • v${installState.installedVersion || item.version}`;
+                } else if (existsOnDisk) {
+                    statusClass = 'status-ready';
+                    statusLabel = `${t('loaderUI.statusReady') || 'Pronto'} • v${item.version}`;
+                } else {
+                    statusClass = 'status-planned';
+                    statusLabel = t('loaderUI.statusPlanned') || 'Planejado';
+                }
+            }
+
+            const permsHtml = item.perms.map(p => `<span class="sb-perm-chip">${escapeHtml(p)}</span>`).join('');
+            let primaryRowHtml = '';
+            if (item.isSupported && item.fileName) {
+                if (!canAutoInstall) {
+                    primaryRowHtml = `<button type="button" class="sb-plugin-install-btn" disabled title="${escapeHtml(t('loaderUI.sbInstallPluginNoDir') || 'Instale ou abra o Sunbird primeiro')}">⚡ ${escapeHtml(t('loaderUI.sbInstallPluginBtn') || 'Instalar')}</button>`;
+                } else if (!isInstalled) {
+                    primaryRowHtml = `<button type="button" class="sb-plugin-install-btn" data-sb-action="install-plugin" data-file="${escapeHtml(item.fileName)}" data-name="${escapeHtml(item.name)}">⚡ ${escapeHtml(t('loaderUI.sbInstallPluginBtn') || 'Instalar no Sunbird')}</button>`;
+                } else if (!isUpToDate) {
+                    primaryRowHtml = `<div class="sb-plugin-primary-row">
+                        <button type="button" class="sb-plugin-install-btn is-update" data-sb-action="install-plugin" data-file="${escapeHtml(item.fileName)}" data-name="${escapeHtml(item.name)}">↻ ${escapeHtml(t('loaderUI.sbUpdatePluginBtn') || 'Atualizar')}</button>
+                        <button type="button" class="sb-plugin-uninstall-btn" data-sb-action="uninstall-plugin" data-file="${escapeHtml(item.fileName)}" data-name="${escapeHtml(item.name)}" title="${escapeHtml(t('loaderUI.sbUninstallPluginBtn') || 'Desinstalar')}">🗑️</button>
+                    </div>`;
+                } else {
+                    primaryRowHtml = `<div class="sb-plugin-primary-row">
+                        <button type="button" class="sb-plugin-install-btn is-installed" data-sb-action="install-plugin" data-file="${escapeHtml(item.fileName)}" data-name="${escapeHtml(item.name)}" title="${escapeHtml(t('loaderUI.sbReinstallPluginTitle') || 'Reinstalar arquivo')}">↻ ${escapeHtml(t('loaderUI.sbReinstallPluginBtn') || 'Reinstalar')}</button>
+                        <button type="button" class="sb-plugin-uninstall-btn is-wide" data-sb-action="uninstall-plugin" data-file="${escapeHtml(item.fileName)}" data-name="${escapeHtml(item.name)}">🗑️ ${escapeHtml(t('loaderUI.sbUninstallPluginBtn') || 'Desinstalar')}</button>
+                    </div>`;
+                }
+            }
+            const footerHtml = item.isSupported && item.fileName
+                ? `${primaryRowHtml}
+                   <div class="sb-plugin-actions-row">
+                        <button type="button" class="sb-plugin-action-btn secondary" data-sb-action="open-plugin" data-file="${escapeHtml(item.fileName)}">📂 ${escapeHtml(t('loaderUI.sbOpenPilotBtn') || 'Pasta do Plugin')}</button>
+                        <button type="button" class="sb-plugin-action-btn secondary" data-sb-action="copy-plugin" data-file="${escapeHtml(item.fileName)}">📋 ${escapeHtml(t('loaderUI.sbCopyPilotBtn') || 'Copiar Caminho')}</button>
+                   </div>`
+                : `<button class="sb-plugin-footer-btn" disabled>${escapeHtml(item.btnLabel)}</button>`;
+            return `
+                <div class="sb-plugin-card ${!item.isSupported ? 'is-legacy-only' : ''}">
+                    <div class="sb-plugin-top">
+                        <div class="sb-plugin-name-row">
+                            <div class="sb-plugin-emoji">${item.icon}</div>
+                            <div class="sb-plugin-name">${escapeHtml(item.name)}</div>
+                        </div>
+                        <span class="sb-plugin-status ${statusClass}">${escapeHtml(statusLabel)}</span>
+                    </div>
+                    <p class="sb-plugin-desc">${escapeHtml(item.desc)}</p>
+                    <div class="sb-plugin-perms">${permsHtml}</div>
+                    ${footerHtml}
+                </div>
+            `;
+        }).join('');
+
+        gridEl.querySelectorAll('[data-sb-action="install-plugin"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const fileName = btn.getAttribute('data-file');
+                const pluginName = btn.getAttribute('data-name') || fileName;
+                const origHtml = btn.innerHTML;
+                btn.disabled = true;
+                btn.textContent = `⏳ ${t('loaderUI.sbInstallingPlugin') || 'Instalando...'}`;
+                try {
+                    const res = await ipcRenderer.invoke('sunbird:install-plugin', fileName);
+                    if (res?.success) {
+                        if (res.env) {
+                            this.loaderEnv = res.env;
+                            this.renderSunbirdCatalog();
+                        }
+                        if (res.disabledInSunbird) {
+                            const msg = (t('loaderUI.sbPluginInstalledDisabledToast') || '{name} atualizado! Ative-o em Configurações → Sunbird → Plugins.').replace('{name}', pluginName);
+                            showToast('⚠️', msg, 'warning');
+                        } else if (res.restartRequired) {
+                            const msg = (t('loaderUI.sbPluginInstalledRestartToast') || '{name} instalado! Reinicie o Discord pelo Sunbird para carregar.').replace('{name}', pluginName);
+                            showToast('✅', msg, 'success');
+                        } else {
+                            const msg = (t('loaderUI.sbPluginInstalledToast') || '{name} instalado no Sunbird!').replace('{name}', pluginName);
+                            showToast('✅', msg, 'success');
+                        }
+                    } else {
+                        showToast('❌', res?.error || 'Falha ao instalar plugin no Sunbird.', 'error');
+                        btn.disabled = false;
+                        btn.innerHTML = origHtml;
+                    }
+                } catch (err) {
+                    showToast('❌', err?.message || 'Falha ao instalar plugin no Sunbird.', 'error');
+                    btn.disabled = false;
+                    btn.innerHTML = origHtml;
+                }
+            });
+        });
+
+        gridEl.querySelectorAll('[data-sb-action="uninstall-plugin"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const fileName = btn.getAttribute('data-file');
+                const pluginName = btn.getAttribute('data-name') || fileName;
+                btn.disabled = true;
+                try {
+                    const res = await ipcRenderer.invoke('sunbird:uninstall-plugin', fileName);
+                    if (res?.success) {
+                        if (res.env) {
+                            this.loaderEnv = res.env;
+                            this.renderSunbirdCatalog();
+                        }
+                        const msg = res.restartRequired
+                            ? (t('loaderUI.sbPluginUninstalledRestartToast') || '{name} removido. Reinicie o Discord pelo Sunbird para aplicar.').replace('{name}', pluginName)
+                            : (t('loaderUI.sbPluginUninstalledToast') || '{name} removido do Sunbird.').replace('{name}', pluginName);
+                        showToast('🗑️', msg, 'info');
+                    } else {
+                        showToast('❌', res?.error || 'Falha ao remover plugin.', 'error');
+                        btn.disabled = false;
+                    }
+                } catch (err) {
+                    showToast('❌', err?.message || 'Falha ao remover plugin.', 'error');
+                    btn.disabled = false;
+                }
+            });
+        });
+
+        gridEl.querySelectorAll('[data-sb-action="open-plugin"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const fileName = btn.getAttribute('data-file');
+                const res = await ipcRenderer.invoke('sunbird:open-plugin-folder', fileName);
+                if (!res?.success) {
+                    showToast('❌', res?.error || 'Arquivo do plugin não encontrado.', 'error');
+                }
+            });
+        });
+        gridEl.querySelectorAll('[data-sb-action="copy-plugin"]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const fileName = btn.getAttribute('data-file');
+                const res = await ipcRenderer.invoke('sunbird:copy-plugin-path', fileName);
+                if (res?.success) {
+                    const msg = (t('loaderUI.sbPluginPathCopied') || 'Caminho de {file} copiado!').replace('{file}', fileName);
+                    showToast('📋', msg, 'success');
+                } else {
+                    showToast('❌', res?.error || 'Falha ao copiar caminho.', 'error');
+                }
+            });
+        });
     },
 
     startAutoRefresh() {
@@ -5384,8 +6458,14 @@ var PluginsTabManager = {
             btn.classList.remove('danger', 'success');
             btn.innerHTML = '<span>⚡</span> <span data-i18n="pluginStore.bdManagerInstall">Instalar SolariManager</span>';
         }
-        // Re-apply translations to the button text
-        if (typeof applyTranslations === 'function') applyTranslations();
+        // Re-apply translations to the button text only (avoid clobbering unrelated dynamic badges)
+        if (typeof t === 'function') {
+            btn.querySelectorAll('[data-i18n]').forEach(el => {
+                const k = el.getAttribute('data-i18n');
+                const val = t(k);
+                if (val && val !== k) el.innerHTML = val;
+            });
+        }
     },
 
     _handleBDRuntimeStatus(data) {
@@ -7679,6 +8759,18 @@ ipcRenderer.on('bd-runtime-status', (event, data) => {
 ipcRenderer.on('bd-plugins-update', (event, plugins) => {
     PluginsTabManager._renderBDPlugins(plugins);
 });
+ipcRenderer.on('loader-environment-update', (event, env) => {
+    const shouldAutoSelect = !PluginsTabManager.initialized || PluginsTabManager._lastDetectedActiveType === null;
+    PluginsTabManager._applyLoaderEnvironment(env, shouldAutoSelect);
+});
+ipcRenderer.on('open-notes-panel', () => {
+    if (typeof switchTab === 'function') {
+        switchTab('plugins-tab');
+    }
+    if (typeof openPluginConfig === 'function') {
+        openPluginConfig('SolariNotes');
+    }
+});
 
 // Listen for plugin update notifications from main process
 ipcRenderer.on('plugins-updated', (event, plugins) => {
@@ -8058,10 +9150,75 @@ setTimeout(() => {
 // ============================================================================
 // ==================== BROWSER EXTENSION TAB MANAGER =========================
 // ============================================================================
+const EXT_MIN_V230 = '2.3.0';
+const EXT_STORE_URL = 'https://chromewebstore.google.com/detail/ekhlmpampeikcibfdmokiibgdcfendgp';
+const EXT_PLATFORM_LIST = ['youtube', 'youtubemusic', 'netflix', 'twitch', 'primevideo'];
+const EXT_PLATFORM_META = {
+    youtube: { label: 'YouTube' },
+    youtubemusic: { label: 'YouTube Music' },
+    netflix: { label: 'Netflix' },
+    twitch: { label: 'Twitch' },
+    primevideo: { label: 'Prime Video' }
+};
+const EXT_PLATFORM_SVGS = {
+    youtube: `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M22.5 7.4a2.8 2.8 0 0 0-2-2C18.8 5 12 5 12 5s-6.8 0-8.5.4a2.8 2.8 0 0 0-2 2C1 9.1 1 12 1 12s0 2.9.5 4.6a2.8 2.8 0 0 0 2 2C5.2 19 12 19 12 19s6.8 0 8.5-.4a2.8 2.8 0 0 0 2-2C23 14.9 23 12 23 12s0-2.9-.5-4.6z"/><path fill="#c40000" d="M9.8 15.2V8.8l5.7 3.2-5.7 3.2z"/></svg>`,
+    youtubemusic: `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="8.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path fill="#ffffff" d="M9.8 8.3v7.4l6.2-3.7-6.2-3.7z"/></svg>`,
+    netflix: `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><rect x="4.5" y="1" width="4.5" height="22" fill="#b20710"/><rect x="15" y="1" width="4.5" height="22" fill="#b20710"/><polygon points="4.5,1 9,1 19.5,23 15,23" fill="#e50914"/></svg>`,
+    twitch: `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M4.2 1 2 4.8v14.8h5.2V23l3.6-3.4h3.5L21 13V1H4.2zm14.9 11.1-2.8 2.8h-4.1l-2.6 2.6v-2.6H6.1V2.9h13v9.2z"/><rect x="10.4" y="6.2" width="1.9" height="5" fill="#ffffff"/><rect x="14.9" y="6.2" width="1.9" height="5" fill="#ffffff"/></svg>`,
+    primevideo: `<svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M9 4.5v9.2l7.4-4.6L9 4.5z"/><path fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" d="M3.5 16.3c4.8 3.6 11.5 3.8 16.4.4"/><path fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17.4 16l2.8.5-.9 2.7"/></svg>`
+};
+const EXT_PLAY_SVG = '<path d="M8 5v14l11-7z"/>';
+const EXT_PAUSE_SVG = '<path d="M6 4h4v16H6zm8 0h4v16h-4z"/>';
+const EXT_EYE_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+const EXT_EYE_OFF_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>';
+const EXT_FOCUS_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
+
+function renderPlatformBadge(platform, size = 'md') {
+    const svg = EXT_PLATFORM_SVGS[platform];
+    if (!svg) return `<span class="ext-plat-badge ${size}">🌐</span>`;
+    return `<span class="ext-plat-badge ${escapeHtml(platform)} ${size}">${svg}</span>`;
+}
+
+function compareSemver(a, b) {
+    const parse = v => String(v || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const pa = parse(a);
+    const pb = parse(b);
+    for (let i = 0; i < 3; i++) {
+        if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+        if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+    }
+    return 0;
+}
+
+function isSafeHttpsThumb(url) {
+    return typeof url === 'string' && /^https:\/\//i.test(url) && url.length <= 512;
+}
+
+function formatClock(secs) {
+    const total = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function getLocalizedExtensionGuideUrl() {
+    const lang = (typeof getCurrentLang === 'function' ? getCurrentLang() : 'en') || 'en';
+    if (lang.startsWith('pt')) return 'https://solarirpc.com/pt/extension';
+    if (lang.startsWith('es')) return 'https://solarirpc.com/es/extension';
+    return 'https://solarirpc.com/extension';
+}
+
 let extensionConnected = false;
 let extensionVersion = null;
+let extensionSupportsV230 = false;
+let lastExtensionStatus = null;
 let lastSessionStats = null;
 let statsTickerInterval = null;
+let npProgressState = null; // { currentTime, duration, state, updatedAt }
+let npActiveTabId = null;
+let npActiveTabHidden = false;
 let extListenersRegistered = false;
 
 const ExtensionTabManager = {
@@ -8074,14 +9231,6 @@ const ExtensionTabManager = {
         const container = document.getElementById('ext-mappings-container');
         if (!container) return;
 
-        const platforms = ['youtube', 'youtubemusic', 'netflix', 'twitch', 'primevideo'];
-        const platformMetadata = {
-            youtube: { label: 'YouTube', icon: '🎥' },
-            youtubemusic: { label: 'YouTube Music', icon: '🎵' },
-            netflix: { label: 'Netflix', icon: '🎬' },
-            twitch: { label: 'Twitch', icon: '🎮' },
-            primevideo: { label: 'Prime Video', icon: '🍿' }
-        };
         const recommendedClientIds = {
             youtube: '1461859944390332496',
             youtubemusic: '1520432295255871498',
@@ -8094,19 +9243,20 @@ const ExtensionTabManager = {
 
         let html = '';
 
-        platforms.forEach(platform => {
-            const meta = platformMetadata[platform];
+        EXT_PLATFORM_LIST.forEach(platform => {
+            const meta = EXT_PLATFORM_META[platform];
             const platformMapping = mappings[platform] || {};
             const currentPresetId = platformMapping.presetId || '';
             const currentClientId = platformMapping.clientId || recommendedClientIds[platform];
 
             const isRecommended = currentClientId === recommendedClientIds[platform];
 
-            // Build Preset options
-            let presetOptions = `<option value="">${t('extensionTab.nonePreset') || '-- Nenhum (Padrão) --'}</option>`;
+            // Build Preset options (escaped)
+            let presetOptions = `<option value="">${escapeHtml(t('extensionTab.nonePreset') || '-- Nenhum (Padrão) --')}</option>`;
             localPresets.forEach(preset => {
+                const safeName = escapeHtml(preset.name);
                 const selectedAttr = preset.name === currentPresetId ? 'selected' : '';
-                presetOptions += `<option value="${preset.name}" ${selectedAttr}>🎮 ${preset.name}</option>`;
+                presetOptions += `<option value="${safeName}" ${selectedAttr}>🎮 ${safeName}</option>`;
             });
 
             // Build Client ID options
@@ -8117,7 +9267,7 @@ const ExtensionTabManager = {
             if (isRecommended) {
                 badgeHtml = `
                     <span style="font-size: 0.75rem; color: #10b981; font-weight: 600; display: flex; align-items: center; gap: 4px;">
-                        <span>✔️</span> ${t('extensionTab.recommended') || 'Recomendado'}
+                        <span>✔️</span> ${escapeHtml(t('extensionTab.recommended') || 'Recomendado')}
                     </span>
                 `;
             } else {
@@ -8125,7 +9275,7 @@ const ExtensionTabManager = {
                     <div style="display: flex; align-items: center; gap: 8px;">
                         <span style="font-size: 0.75rem; color: #fbbf24; font-weight: 600;" title="Não recomendado">⚠️</span>
                         <button class="btn-restore-recommended" data-platform="${platform}" style="padding: 2px 6px; font-size: 0.7rem; border-radius: 4px; background: rgba(96,165,250,0.15); color: #60a5fa; border: 1px solid rgba(96,165,250,0.3); cursor: pointer; transition: all 0.2s;">
-                            ${t('extensionTab.useRecommended') || 'Usar Recomendado'}
+                            ${escapeHtml(t('extensionTab.useRecommended') || 'Usar Recomendado')}
                         </button>
                     </div>
                 `;
@@ -8133,24 +9283,23 @@ const ExtensionTabManager = {
 
             html += `
                 <div class="ext-mapping-row" style="display: flex; flex-direction: column; gap: 8px; padding: 12px; background: rgba(255,255,255,0.02); border: 1px solid var(--border-subtle); border-radius: 10px;">
-                    <!-- Header -->
                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-weight: 600; font-size: 0.95rem;">${meta.icon} ${meta.label}</span>
+                        <span class="ext-plat-row-label" style="font-weight: 600; font-size: 0.92rem;">
+                            ${renderPlatformBadge(platform, 'sm')}
+                            <span>${escapeHtml(meta.label)}</span>
+                        </span>
                         <div class="mapping-badge-container-${platform}">
                             ${badgeHtml}
                         </div>
                     </div>
-                    <!-- Fields -->
                     <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                        <!-- Preset Dropdown -->
                         <div style="flex: 1; min-width: 140px; display: flex; flex-direction: column; gap: 4px;">
-                            <label style="font-size: 0.75rem; color: var(--text-dim);">${t('presets.title') || 'Preset'}</label>
+                            <label style="font-size: 0.75rem; color: var(--text-dim);">${escapeHtml(t('presets.title') || 'Preset')}</label>
                             <select class="form-select ext-preset-select" data-platform="${platform}" style="width: 100%; padding: 6px 10px; border-radius: 8px; background: var(--bg-hover); color: var(--text); border: 1px solid var(--border-default);">
                                 ${presetOptions}
                             </select>
                         </div>
-                        <!-- Client ID Dropdown -->
-                        <div style="flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 4px;">
+                        <div style="flex: 1; min-width: 160px; display: flex; flex-direction: column; gap: 4px;">
                             <label style="font-size: 0.75rem; color: var(--text-dim);">Client ID</label>
                             <select class="form-select ext-client-id-select" data-platform="${platform}" style="width: 100%; padding: 6px 10px; border-radius: 8px; background: var(--bg-hover); color: var(--text); border: 1px solid var(--border-default);">
                                 ${clientIdOptions}
@@ -8164,7 +9313,7 @@ const ExtensionTabManager = {
         container.innerHTML = html;
 
         // Set lastValue dataset and bind event listeners
-        platforms.forEach(platform => {
+        EXT_PLATFORM_LIST.forEach(platform => {
             const presetSelect = container.querySelector(`.ext-preset-select[data-platform="${platform}"]`);
             const clientIdSelect = container.querySelector(`.ext-client-id-select[data-platform="${platform}"]`);
             const restoreBtn = container.querySelector(`.btn-restore-recommended[data-platform="${platform}"]`);
@@ -8198,23 +9347,19 @@ const ExtensionTabManager = {
     handlePresetChange(platform, select) {
         const selectedPresetName = select.value;
 
-        // If no preset chosen, it's always valid
         if (!selectedPresetName) {
             this.saveMapping(platform, selectedPresetName, null);
             select.dataset.lastValue = selectedPresetName;
             return;
         }
 
-        // Find the preset object to validate
         const preset = localPresets.find(p => p.name === selectedPresetName);
         if (!preset) {
-            // Preset not found (defensive check)
             this.saveMapping(platform, selectedPresetName, null);
             select.dataset.lastValue = selectedPresetName;
             return;
         }
 
-        // Validate activity type constraint
         const activityType = parseInt(preset.type);
         let isValid = false;
         let expectedVerb = '';
@@ -8231,26 +9376,16 @@ const ExtensionTabManager = {
         }
 
         if (!isValid) {
-            const platformLabel = {
-                youtube: 'YouTube',
-                youtubemusic: 'YouTube Music',
-                netflix: 'Netflix',
-                twitch: 'Twitch',
-                primevideo: 'Prime Video'
-            }[platform];
-
+            const platformLabel = EXT_PLATFORM_META[platform]?.label || platform;
             const errorMsg = (t('extensionTab.invalidActivityDesc') || "For the platform {platform}, the preset must be configured as '{expected}'.")
                 .replace('{platform}', platformLabel)
                 .replace('{expected}', expectedVerb);
 
             showToast('⚠️', errorMsg, 'warning');
-            
-            // Revert selection
             select.value = select.dataset.lastValue || '';
             return;
         }
 
-        // If valid, save
         this.saveMapping(platform, selectedPresetName, null);
         select.dataset.lastValue = selectedPresetName;
     },
@@ -8293,10 +9428,7 @@ const ExtensionTabManager = {
             appSettings.extensionMappings[platform].clientId = clientId;
         }
 
-        // Send save IPC event
         ipcRenderer.send('save-app-settings', { extensionMappings: appSettings.extensionMappings });
-
-        // Re-render to update badges/UI state
         this.renderMappings();
     },
 
@@ -8304,12 +9436,22 @@ const ExtensionTabManager = {
         if (extListenersRegistered) return;
 
         const extTabMode = document.getElementById('ext-tab-mode');
+        const extSmartAuto = document.getElementById('ext-toggle-smart-auto');
         const extToggleIncognito = document.getElementById('ext-toggle-incognito');
-        const platforms = ['youtube', 'youtubemusic', 'netflix', 'twitch', 'primevideo'];
+        const extToggleThumbnails = document.getElementById('ext-toggle-thumbnails');
+        const extToggleButtons = document.getElementById('ext-toggle-buttons');
+        const extResetStatsBtn = document.getElementById('ext-reset-stats-btn');
+        const extUpdateStoreBtn = document.getElementById('ext-update-store-btn');
 
         if (extTabMode) {
             extTabMode.addEventListener('change', () => {
                 ipcRenderer.send('control-extension', { action: 'set_tab_mode', mode: extTabMode.value });
+            });
+        }
+
+        if (extSmartAuto) {
+            extSmartAuto.addEventListener('change', () => {
+                ipcRenderer.send('control-extension', { action: 'set_smart_auto', enabled: extSmartAuto.checked });
             });
         }
 
@@ -8319,7 +9461,19 @@ const ExtensionTabManager = {
             });
         }
 
-        platforms.forEach(plat => {
+        if (extToggleThumbnails) {
+            extToggleThumbnails.addEventListener('change', () => {
+                ipcRenderer.send('control-extension', { action: 'set_show_thumbnails', enabled: extToggleThumbnails.checked });
+            });
+        }
+
+        if (extToggleButtons) {
+            extToggleButtons.addEventListener('change', () => {
+                ipcRenderer.send('control-extension', { action: 'set_show_buttons', enabled: extToggleButtons.checked });
+            });
+        }
+
+        EXT_PLATFORM_LIST.forEach(plat => {
             const toggle = document.getElementById(`ext-track-${plat}`);
             if (toggle) {
                 toggle.addEventListener('change', () => {
@@ -8332,17 +9486,67 @@ const ExtensionTabManager = {
             }
         });
 
-        // Download and tutorial buttons event listeners
+        // Now Playing remote controls
+        const bindMediaBtn = (id, command) => {
+            const btn = document.getElementById(id);
+            if (!btn) return;
+            btn.addEventListener('click', () => {
+                if (btn.disabled) return;
+                ipcRenderer.send('control-extension', {
+                    action: 'media_control',
+                    command,
+                    tabId: npActiveTabId
+                });
+            });
+        };
+        bindMediaBtn('ext-np-prev', 'prev');
+        bindMediaBtn('ext-np-playpause', 'toggle_play');
+        bindMediaBtn('ext-np-next', 'next');
+
+        const focusBtn = document.getElementById('ext-np-focus-btn');
+        if (focusBtn) {
+            focusBtn.addEventListener('click', () => {
+                if (npActiveTabId !== null) {
+                    ipcRenderer.send('control-extension', { action: 'focus_tab', tabId: npActiveTabId });
+                }
+            });
+        }
+
+        const hideBtn = document.getElementById('ext-np-hide-btn');
+        if (hideBtn) {
+            hideBtn.addEventListener('click', () => {
+                if (npActiveTabId !== null) {
+                    ipcRenderer.send('control-extension', { action: 'toggle_hide_tab', tabId: npActiveTabId });
+                }
+            });
+        }
+
+        if (extResetStatsBtn) {
+            extResetStatsBtn.addEventListener('click', () => {
+                ipcRenderer.send('reset-extension-stats');
+                if (typeof showToast === 'function') {
+                    showToast('📊', t('extensionTab.statsResetToast') || 'Estatísticas resetadas!', 'success');
+                }
+            });
+        }
+
+        if (extUpdateStoreBtn) {
+            extUpdateStoreBtn.addEventListener('click', () => {
+                ipcRenderer.send('open-external-url', EXT_STORE_URL);
+            });
+        }
+
+        // Download and tutorial buttons
         const extDownloadBtn = document.getElementById('ext-download-btn');
         const extGuideBtn = document.getElementById('ext-guide-btn');
         if (extDownloadBtn) {
             extDownloadBtn.addEventListener('click', () => {
-                ipcRenderer.send('open-external-url', 'https://chromewebstore.google.com/detail/ekhlmpampeikcibfdmokiibgdcfendgp');
+                ipcRenderer.send('open-external-url', EXT_STORE_URL);
             });
         }
         if (extGuideBtn) {
             extGuideBtn.addEventListener('click', () => {
-                ipcRenderer.send('open-external-url', 'https://solarirpc.com/guides#plugins-ext-pt');
+                ipcRenderer.send('open-external-url', getLocalizedExtensionGuideUrl());
             });
         }
 
@@ -8355,14 +9559,17 @@ const ExtensionTabManager = {
 
     update(data) {
         extensionConnected = true;
+        lastExtensionStatus = data || {};
         if (data && data.version) {
             extensionVersion = data.version;
         }
+        extensionSupportsV230 = compareSemver(extensionVersion, EXT_MIN_V230) >= 0;
 
-        // Update connection status visual
         const statusCard = document.getElementById('ext-status-card');
         const statusDesc = document.getElementById('ext-status-desc');
         const connBadge = document.getElementById('ext-connection-badge');
+        const outdatedBanner = document.getElementById('ext-outdated-banner');
+        const nowPlayingCard = document.getElementById('ext-now-playing-card');
         const mainGrid = document.getElementById('ext-main-grid');
         const disconnectedState = document.getElementById('ext-disconnected-state');
 
@@ -8380,27 +9587,59 @@ const ExtensionTabManager = {
         }
 
         if (statusDesc) {
-            // Remove data-i18n to prevent applyTranslations from overwriting the dynamically formatted string
             statusDesc.removeAttribute('data-i18n');
-            statusDesc.textContent = t('extensionTab.statusConnected').replace('{version}', extensionVersion || '2.2.0');
+            statusDesc.textContent = t('extensionTab.statusConnected').replace('{version}', extensionVersion || '0.0.0');
         }
 
+        if (outdatedBanner) {
+            outdatedBanner.style.display = (extensionVersion && extensionVersion !== '0.0.0' && !extensionSupportsV230)
+                ? 'flex'
+                : 'none';
+        }
+
+        if (nowPlayingCard) nowPlayingCard.style.display = 'flex';
         if (mainGrid) mainGrid.style.display = 'grid';
         if (disconnectedState) disconnectedState.style.display = 'none';
 
-        // Update form elements
+        // General controls sync
         const extTabMode = document.getElementById('ext-tab-mode');
+        const extSmartAuto = document.getElementById('ext-toggle-smart-auto');
         const extToggleIncognito = document.getElementById('ext-toggle-incognito');
+        const extToggleThumbnails = document.getElementById('ext-toggle-thumbnails');
+        const extToggleButtons = document.getElementById('ext-toggle-buttons');
+        const smartAutoRow = document.getElementById('ext-smart-auto-row');
+        const requiresHint = t('extensionTab.requiresUpdateHint') || 'Requer Solari Media v2.3.0+';
 
         if (extTabMode && document.activeElement !== extTabMode) {
             extTabMode.value = data.tabMode || 'auto';
         }
 
-        if (extToggleIncognito && document.activeElement !== extToggleIncognito) {
-            extToggleIncognito.checked = !!data.incognitoMode;
+        if (extToggleIncognito && document.activeElement !== extToggleIncognito && typeof data.incognitoMode === 'boolean') {
+            extToggleIncognito.checked = data.incognitoMode;
         }
 
-        // Platforms checkbox state
+        const setV230Toggle = (el, value, extraDisabled = false) => {
+            if (!el) return;
+            const row = el.closest('.settings-row');
+            const disabled = !extensionSupportsV230 || extraDisabled;
+            el.disabled = disabled;
+            if (row) {
+                row.classList.toggle('ext-requires-update', !extensionSupportsV230);
+                row.title = !extensionSupportsV230 ? requiresHint : '';
+            }
+            if (document.activeElement !== el && typeof value === 'boolean') {
+                el.checked = value;
+            }
+        };
+
+        if (smartAutoRow) {
+            smartAutoRow.style.display = (data.tabMode || 'auto') === 'auto' ? '' : 'none';
+        }
+        setV230Toggle(extSmartAuto, data.smartAutoMode);
+        setV230Toggle(extToggleThumbnails, data.showThumbnails);
+        setV230Toggle(extToggleButtons, data.showButtons);
+
+        // Platform toggles
         if (data.platforms) {
             Object.keys(data.platforms).forEach(plat => {
                 const toggle = document.getElementById(`ext-track-${plat}`);
@@ -8410,17 +9649,22 @@ const ExtensionTabManager = {
             });
         }
 
-        // Available tabs rendering
+        // Now Playing hero card
+        this.renderNowPlaying(data);
+
+        // Detected tabs list
         const listContainer = document.getElementById('ext-tabs-list-container');
         if (listContainer) {
             listContainer.innerHTML = '';
-            const available = data.availableTabs || [];
+            const available = Array.isArray(data.availableTabs) ? data.availableTabs : [];
+            const isManualMode = data.tabMode === 'manual';
+            const hiddenSet = new Set(Array.isArray(data.hiddenTabs) ? data.hiddenTabs : []);
 
             if (available.length === 0) {
                 listContainer.innerHTML = `
                     <div class="ext-empty-tabs">
                         <span class="ext-empty-tabs-icon">🌐</span>
-                        <span data-i18n="extensionTab.noActiveTabs">${t('extensionTab.noActiveTabs')}</span>
+                        <span data-i18n="extensionTab.noActiveTabs">${escapeHtml(t('extensionTab.noActiveTabs'))}</span>
                     </div>
                 `;
             } else {
@@ -8428,32 +9672,76 @@ const ExtensionTabManager = {
                     const item = document.createElement('div');
                     item.className = 'ext-tab-item';
                     const isPrimary = data.primaryTabId == tab.tabId;
-                    if (isPrimary) item.classList.add('active');
+                    const isHidden = !!tab.isHidden || hiddenSet.has(tab.tabId);
+                    const isLive = tab.activity === 'live';
+                    const isPaused = tab.state === 'paused';
 
-                    // Determine icon
-                    const icons = { youtube: '🎥', youtubemusic: '🎵', netflix: '🎬', twitch: '🎮', primevideo: '🍿' };
-                    const icon = icons[tab.platform] || '🌐';
+                    if (isPrimary && !isHidden) item.classList.add('active');
+                    if (isHidden) item.classList.add('is-hidden-tab');
+                    if (!isManualMode) {
+                        item.classList.add('is-auto-mode');
+                        item.title = t('extensionTab.autoModeTabHint') || 'Altere para o modo Manual para selecionar uma aba fixa.';
+                    }
+
+                    let badgeClass = 'inactive';
+                    let badgeText = t('extensionTab.inactiveLabel');
+                    if (isHidden) {
+                        badgeClass = 'is-hidden';
+                        badgeText = t('extensionTab.stateHidden') || 'Oculta';
+                    } else if (isPrimary && isLive) {
+                        badgeClass = 'live';
+                        badgeText = t('extensionTab.stateLive') || 'LIVE';
+                    } else if (isPrimary && isPaused) {
+                        badgeClass = 'paused';
+                        badgeText = t('extensionTab.statePaused') || 'Pausado';
+                    } else if (isPrimary) {
+                        badgeClass = 'active';
+                        badgeText = t('extensionTab.activeLabel');
+                    }
+
+                    const safeTitle = escapeHtml(tab.title || '');
+                    const safePlatLabel = escapeHtml(EXT_PLATFORM_META[tab.platform]?.label || String(tab.platform || '').toUpperCase());
+                    const actionsHtml = extensionSupportsV230 ? `
+                        <div class="ext-tab-actions">
+                            <button type="button" class="ext-tab-mini-btn ext-tab-focus" title="${escapeHtml(t('extensionTab.btnFocusTab') || 'Ir para a aba')}">${EXT_FOCUS_SVG}</button>
+                            <button type="button" class="ext-tab-mini-btn ext-tab-hide ${isHidden ? 'is-hidden' : ''}" title="${escapeHtml(isHidden ? (t('extensionTab.btnUnhideTab') || 'Mostrar aba') : (t('extensionTab.btnHideTab') || 'Ocultar esta aba'))}">${isHidden ? EXT_EYE_SVG : EXT_EYE_OFF_SVG}</button>
+                        </div>
+                    ` : '';
 
                     item.innerHTML = `
-                        <div class="ext-tab-icon">${icon}</div>
+                        ${renderPlatformBadge(tab.platform, 'sm')}
                         <div class="ext-tab-details">
-                            <div class="ext-tab-title" title="${tab.title}">${tab.title}</div>
-                            <div class="ext-tab-subtitle">${tab.platform.toUpperCase()}</div>
+                            <div class="ext-tab-title" title="${safeTitle}">${safeTitle}</div>
+                            <div class="ext-tab-subtitle">${safePlatLabel}</div>
                         </div>
-                        <span class="ext-tab-badge ${isPrimary ? 'active' : 'inactive'}">
-                            ${isPrimary ? t('extensionTab.activeLabel') : t('extensionTab.inactiveLabel')}
-                        </span>
+                        <span class="ext-tab-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+                        ${actionsHtml}
                     `;
 
-                    // Handle manual switch click
                     item.addEventListener('click', () => {
-                        if (data.tabMode === 'manual' && !isPrimary) {
+                        if (isManualMode && !isPrimary && !isHidden) {
                             ipcRenderer.send('control-extension', {
                                 action: 'set_primary_tab',
                                 tabId: tab.tabId
                             });
                         }
                     });
+
+                    const focusBtnEl = item.querySelector('.ext-tab-focus');
+                    if (focusBtnEl) {
+                        focusBtnEl.addEventListener('click', (e) => {
+                            e.stopPropagation();
+                            ipcRenderer.send('control-extension', { action: 'focus_tab', tabId: tab.tabId });
+                        });
+                    }
+
+                    const hideBtnEl = item.querySelector('.ext-tab-hide');
+                    if (hideBtnEl) {
+                        hideBtnEl.addEventListener('click', (e) => {
+                            e.stopPropagation();
+                            ipcRenderer.send('control-extension', { action: 'toggle_hide_tab', tabId: tab.tabId });
+                        });
+                    }
 
                     listContainer.appendChild(item);
                 });
@@ -8467,11 +9755,193 @@ const ExtensionTabManager = {
         this.renderMappings();
     },
 
+    renderNowPlaying(data) {
+        const accent = document.getElementById('ext-np-accent');
+        const thumb = document.getElementById('ext-np-thumb');
+        const icon = document.getElementById('ext-np-icon');
+        const platEl = document.getElementById('ext-np-platform');
+        const stateEl = document.getElementById('ext-np-state');
+        const titleEl = document.getElementById('ext-np-title');
+        const subEl = document.getElementById('ext-np-subtitle');
+        const noticeEl = document.getElementById('ext-np-notice');
+        const focusBtn = document.getElementById('ext-np-focus-btn');
+        const hideBtn = document.getElementById('ext-np-hide-btn');
+        const progressWrap = document.getElementById('ext-np-progress');
+        const controlsWrap = document.getElementById('ext-np-controls');
+        const prevBtn = document.getElementById('ext-np-prev');
+        const playPauseBtn = document.getElementById('ext-np-playpause');
+        const playPauseIcon = document.getElementById('ext-np-playpause-icon');
+        const nextBtn = document.getElementById('ext-np-next');
+
+        if (!titleEl || !subEl || !platEl) return;
+
+        const cm = data && data.currentMedia;
+        const media = cm && cm.data;
+        const plat = cm && cm.platform;
+        const isPlatEnabled = plat ? (data.platforms?.[plat]?.enabled !== false) : false;
+
+        if (!cm || !media || !isPlatEnabled) {
+            npActiveTabId = null;
+            npActiveTabHidden = false;
+            npProgressState = null;
+            if (accent) accent.className = 'ext-np-accent';
+            if (thumb) { thumb.style.display = 'none'; thumb.removeAttribute('src'); }
+            if (icon) { icon.style.display = 'flex'; icon.innerHTML = '🌐'; }
+            platEl.setAttribute('data-i18n', 'extensionTab.nowPlayingTitle');
+            platEl.textContent = t('extensionTab.nowPlayingTitle') || 'Reproduzindo Agora';
+            if (stateEl) stateEl.style.display = 'none';
+            titleEl.setAttribute('data-i18n', 'extensionTab.nowPlayingIdle');
+            titleEl.textContent = t('extensionTab.nowPlayingIdle') || 'Nenhuma mídia ativa no momento';
+            subEl.setAttribute('data-i18n', 'extensionTab.nowPlayingIdleDesc');
+            subEl.textContent = t('extensionTab.nowPlayingIdleDesc') || 'Abra um vídeo, música ou live no navegador para controlar por aqui.';
+            if (noticeEl) noticeEl.style.display = 'none';
+            if (focusBtn) focusBtn.style.display = 'none';
+            if (hideBtn) hideBtn.style.display = 'none';
+            if (progressWrap) progressWrap.style.display = 'none';
+            if (controlsWrap) controlsWrap.style.display = 'none';
+            return;
+        }
+
+        npActiveTabId = cm.tabId ?? data.primaryTabId ?? null;
+        npActiveTabHidden = !!cm.isHidden;
+
+        const isIncognito = !!data.incognitoMode;
+        const isBlacklisted = !!(data.filterState && data.filterState.blocked && data.filterState.reason === 'blacklist');
+        const isPlaying = media.state === 'playing';
+        const isPaused = media.state === 'paused';
+        const isLive = media.activity === 'live';
+        const isPlayback = ['watching', 'music', 'live', 'shorts', 'vod'].includes(media.activity);
+
+        if (accent) accent.className = `ext-np-accent ${escapeHtml(plat)}`;
+        platEl.removeAttribute('data-i18n');
+        platEl.textContent = EXT_PLATFORM_META[plat]?.label || plat;
+
+        // Thumbnail vs platform SVG fallback
+        const safeThumb = !isIncognito && isSafeHttpsThumb(media.thumbnail) ? media.thumbnail : null;
+        if (safeThumb && thumb && icon) {
+            thumb.src = safeThumb;
+            thumb.style.display = 'block';
+            icon.style.display = 'none';
+            thumb.onerror = () => {
+                thumb.style.display = 'none';
+                icon.style.display = 'flex';
+                icon.innerHTML = renderPlatformBadge(plat, 'md');
+            };
+        } else if (thumb && icon) {
+            thumb.style.display = 'none';
+            icon.style.display = 'flex';
+            icon.innerHTML = renderPlatformBadge(plat, 'md');
+        }
+
+        // State pill
+        if (stateEl) {
+            stateEl.style.display = 'inline-flex';
+            if (npActiveTabHidden) {
+                stateEl.className = 'ext-np-state is-hidden';
+                stateEl.textContent = t('extensionTab.stateHidden') || 'Oculta';
+            } else if (isIncognito) {
+                stateEl.className = 'ext-np-state incognito';
+                stateEl.textContent = t('extensionTab.stateIncognito') || 'Incógnito';
+            } else if (isBlacklisted) {
+                stateEl.className = 'ext-np-state blacklist';
+                stateEl.textContent = t('extensionTab.stateBlacklist') || 'Bloqueada';
+            } else if (isLive) {
+                stateEl.className = 'ext-np-state live';
+                stateEl.textContent = t('extensionTab.stateLive') || 'LIVE';
+            } else if (isPaused) {
+                stateEl.className = 'ext-np-state paused';
+                stateEl.textContent = t('extensionTab.statePaused') || 'Pausado';
+            } else if (isPlaying) {
+                stateEl.className = 'ext-np-state';
+                stateEl.textContent = t('extensionTab.statePlaying') || 'Reproduzindo';
+            } else {
+                stateEl.style.display = 'none';
+            }
+        }
+
+        titleEl.removeAttribute('data-i18n');
+        subEl.removeAttribute('data-i18n');
+        if (isIncognito) {
+            titleEl.textContent = EXT_PLATFORM_META[plat]?.label || plat;
+            subEl.textContent = t('extensionTab.stateIncognito') || 'Modo Incógnito ativo';
+        } else {
+            titleEl.textContent = media.title || EXT_PLATFORM_META[plat]?.label || plat;
+            subEl.textContent = media.subtitle || '';
+        }
+
+        if (noticeEl) {
+            if (isBlacklisted && !isIncognito) {
+                noticeEl.style.display = 'inline-flex';
+                const term = data.filterState?.term ? ` (${data.filterState.term})` : '';
+                noticeEl.textContent = `${t('extensionTab.stateBlacklist') || 'Bloqueada pela blacklist'}${term}`;
+            } else {
+                noticeEl.style.display = 'none';
+            }
+        }
+
+        // Quick action buttons (v2.3.0+)
+        const showQuick = extensionSupportsV230 && npActiveTabId !== null;
+        if (focusBtn) focusBtn.style.display = showQuick ? 'inline-flex' : 'none';
+        if (hideBtn) {
+            hideBtn.style.display = showQuick ? 'inline-flex' : 'none';
+            hideBtn.classList.toggle('is-active', npActiveTabHidden);
+            hideBtn.title = npActiveTabHidden
+                ? (t('extensionTab.btnUnhideTab') || 'Mostrar aba')
+                : (t('extensionTab.btnHideTab') || 'Ocultar esta aba');
+            hideBtn.innerHTML = npActiveTabHidden ? EXT_EYE_SVG : EXT_EYE_OFF_SVG;
+        }
+
+        // Progress bar
+        const dur = Number(media.extra?.duration) || 0;
+        const cur = Number(media.extra?.currentTime) || 0;
+        if (progressWrap && !isLive && dur > 0) {
+            progressWrap.style.display = 'flex';
+            npProgressState = { currentTime: cur, duration: dur, state: media.state, updatedAt: Date.now() };
+            this.updateNowPlayingProgress();
+        } else {
+            npProgressState = null;
+            if (progressWrap) progressWrap.style.display = 'none';
+        }
+
+        // Media playback controls (v2.3.0+)
+        if (controlsWrap && extensionSupportsV230 && isPlayback && media.extra?.canControl !== false && !npActiveTabHidden) {
+            controlsWrap.style.display = 'flex';
+            const canSkip = media.extra?.canSkip !== false;
+            if (prevBtn) prevBtn.disabled = !canSkip;
+            if (nextBtn) nextBtn.disabled = !canSkip;
+            if (playPauseBtn) playPauseBtn.disabled = false;
+            if (playPauseIcon) playPauseIcon.innerHTML = isPlaying ? EXT_PAUSE_SVG : EXT_PLAY_SVG;
+        } else if (controlsWrap) {
+            controlsWrap.style.display = 'none';
+        }
+    },
+
+    updateNowPlayingProgress() {
+        if (!npProgressState) return;
+        const extTab = document.getElementById('extension-tab');
+        if (document.hidden || (extTab && !extTab.classList.contains('active'))) return;
+
+        const elapsedEl = document.getElementById('ext-np-elapsed');
+        const fillEl = document.getElementById('ext-np-fill');
+        const durationEl = document.getElementById('ext-np-duration');
+        if (!elapsedEl || !fillEl || !durationEl) return;
+
+        const delta = npProgressState.state === 'playing'
+            ? (Date.now() - npProgressState.updatedAt) / 1000
+            : 0;
+        const current = Math.min(npProgressState.duration, Math.max(0, npProgressState.currentTime + delta));
+        const pct = npProgressState.duration > 0 ? (current / npProgressState.duration) * 100 : 0;
+
+        elapsedEl.textContent = formatClock(current);
+        durationEl.textContent = formatClock(npProgressState.duration);
+        fillEl.style.width = `${pct.toFixed(2)}%`;
+    },
+
     renderStats() {
         const statsContainer = document.getElementById('ext-stats-container');
+        const totalEl = document.getElementById('ext-stats-total');
         if (!statsContainer || !lastSessionStats) return;
 
-        // Skip DOM reconstruction if window is hidden or extension tab is not active
         const extTab = document.getElementById('extension-tab');
         if (document.hidden || (extTab && !extTab.classList.contains('active'))) {
             return;
@@ -8479,28 +9949,25 @@ const ExtensionTabManager = {
 
         statsContainer.innerHTML = '';
         const platformTime = lastSessionStats.platformTime || {};
-        const platforms = [
-            { id: 'youtube', label: 'YouTube', icon: '🎥' },
-            { id: 'youtubemusic', label: 'YouTube Music', icon: '🎵' },
-            { id: 'netflix', label: 'Netflix', icon: '🎬' },
-            { id: 'twitch', label: 'Twitch', icon: '🎮' },
-            { id: 'primevideo', label: 'Prime Video', icon: '🍿' }
-        ];
 
-        // Calc total time
         let totalTime = 0;
-        platforms.forEach(p => {
-            totalTime += platformTime[p.id] || 0;
+        EXT_PLATFORM_LIST.forEach(id => {
+            totalTime += platformTime[id] || 0;
         });
 
-        platforms.forEach(p => {
-            const time = platformTime[p.id] || 0;
+        if (totalEl) {
+            totalEl.textContent = formatDuration(totalTime);
+        }
+
+        EXT_PLATFORM_LIST.forEach(id => {
+            const label = EXT_PLATFORM_META[id]?.label || id;
+            const time = platformTime[id] || 0;
             const pct = totalTime > 0 ? (time / totalTime) * 100 : 0;
             const item = document.createElement('div');
             item.className = 'ext-stat-item';
             item.innerHTML = `
                 <div class="ext-stat-header">
-                    <div class="ext-stat-label"><span>${p.icon}</span> ${p.label}</div>
+                    <div class="ext-stat-label">${renderPlatformBadge(id, 'xs')} ${escapeHtml(label)}</div>
                     <div class="ext-stat-time">${formatDuration(time)}</div>
                 </div>
                 <div class="ext-stat-track">
@@ -8521,6 +9988,9 @@ const ExtensionTabManager = {
                 lastSessionStats.platformTime[cur] = (lastSessionStats.platformTime[cur] || 0) + 1000;
                 this.renderStats();
             }
+            if (npProgressState && npProgressState.state === 'playing') {
+                this.updateNowPlayingProgress();
+            }
         }, 1000);
     },
 
@@ -8534,12 +10004,19 @@ const ExtensionTabManager = {
     disconnect() {
         extensionConnected = false;
         extensionVersion = null;
+        extensionSupportsV230 = false;
+        lastExtensionStatus = null;
+        npProgressState = null;
+        npActiveTabId = null;
+        npActiveTabHidden = false;
         this.stopTicking();
         lastSessionStats = null;
 
         const statusCard = document.getElementById('ext-status-card');
         const statusDesc = document.getElementById('ext-status-desc');
         const connBadge = document.getElementById('ext-connection-badge');
+        const outdatedBanner = document.getElementById('ext-outdated-banner');
+        const nowPlayingCard = document.getElementById('ext-now-playing-card');
         const mainGrid = document.getElementById('ext-main-grid');
         const disconnectedState = document.getElementById('ext-disconnected-state');
 
@@ -8561,6 +10038,8 @@ const ExtensionTabManager = {
             statusDesc.textContent = t('extensionTab.statusDisconnected');
         }
 
+        if (outdatedBanner) outdatedBanner.style.display = 'none';
+        if (nowPlayingCard) nowPlayingCard.style.display = 'none';
         if (mainGrid) mainGrid.style.display = 'none';
         if (disconnectedState) disconnectedState.style.display = 'flex';
     }
@@ -8595,10 +10074,438 @@ ipcRenderer.on('extension-disconnected-event', () => {
     ExtensionTabManager.disconnect();
 });
 
+ipcRenderer.on('extension-stats-reset', (event, stats) => {
+    if (lastSessionStats) {
+        lastSessionStats.platformTime = stats || { youtube: 0, youtubemusic: 0, netflix: 0, twitch: 0, primevideo: 0 };
+        ExtensionTabManager.renderStats();
+    }
+});
+
 document.addEventListener('languageChanged', () => {
-    if (extensionConnected) {
+    if (extensionConnected && lastExtensionStatus) {
+        ExtensionTabManager.update(lastExtensionStatus);
+    } else if (extensionConnected) {
         ExtensionTabManager.queryStatus();
     } else {
         ExtensionTabManager.disconnect();
     }
+    if (window.RpcOrchestratorUI && typeof window.RpcOrchestratorUI.render === 'function') {
+        window.RpcOrchestratorUI.render();
+    }
+});
+
+// ============================================================================
+// ================== PRIORITY ORDER & MULTI-RPC MANAGER UI ===================
+// ============================================================================
+const RPC_DEFAULT_ORDER = [
+    'manualPreset',
+    'autoDetectProcess',
+    'browserExtension',
+    'autoDetectWebsite',
+    'defaultFallback'
+];
+
+const RPC_SOURCE_META = {
+    manualPreset: { icon: '✏️', nameKey: 'rpcOrchestrator.srcManual', descKey: 'rpcOrchestrator.srcManualDesc', fallbackName: 'Manual Preset', fallbackDesc: 'Status set manually via Update Status or preset click.' },
+    autoDetectProcess: { icon: '🎮', nameKey: 'rpcOrchestrator.srcProcess', descKey: 'rpcOrchestrator.srcProcessDesc', fallbackName: 'Auto-Detect (Apps & Games)', fallbackDesc: 'Running PC executables matched in Auto-Detect.' },
+    browserExtension: { icon: '🧩', nameKey: 'rpcOrchestrator.srcExtension', descKey: 'rpcOrchestrator.srcExtensionDesc', fallbackName: 'Browser Extension', fallbackDesc: 'YouTube, YouTube Music, Netflix, Twitch, and Prime Video.' },
+    autoDetectWebsite: { icon: '🌐', nameKey: 'rpcOrchestrator.srcWebsite', descKey: 'rpcOrchestrator.srcWebsiteDesc', fallbackName: 'Auto-Detect (Websites)', fallbackDesc: 'Browser window title detection fallback.' },
+    defaultFallback: { icon: '💤', nameKey: 'rpcOrchestrator.srcFallback', descKey: 'rpcOrchestrator.srcFallbackDesc', fallbackName: 'Default / Fallback', fallbackDesc: 'Displayed when no other source is active.' }
+};
+
+const RpcOrchestratorUI = {
+    state: {
+        priorityOrder: [...RPC_DEFAULT_ORDER],
+        multiRpcEnabled: false,
+        pinnedPresets: [],
+        maxSlots: 5,
+        maxPinnedPresets: 4,
+        slots: [],
+        sourceStates: {}
+    },
+    initialized: false,
+    dragSourceKey: null,
+
+    init() {
+        if (this.initialized) return;
+        this.initialized = true;
+
+        const resetBtn = document.getElementById('rpcResetPriorityBtn');
+        const multiToggle = document.getElementById('rpcMultiEnabledToggle');
+        const pinBtn = document.getElementById('rpcPinPresetBtn');
+        const pinSelect = document.getElementById('rpcPinnedPresetSelect');
+
+        if (resetBtn) {
+            resetBtn.addEventListener('click', () => {
+                ipcRenderer.send('reset-priority-order');
+                if (typeof showToast === 'function') {
+                    showToast('📊', t('rpcOrchestrator.priorityResetToast') || 'Priority order reset to default!', 'info');
+                }
+            });
+        }
+
+        if (multiToggle) {
+            multiToggle.addEventListener('change', () => {
+                const enabled = !!multiToggle.checked;
+                this.state.multiRpcEnabled = enabled;
+                ipcRenderer.send('update-multi-rpc-settings', { enabled });
+                if (typeof renderPresets === 'function' && Array.isArray(localPresets)) {
+                    renderPresets(localPresets);
+                }
+                this.render();
+            });
+        }
+
+        if (pinBtn && pinSelect) {
+            pinBtn.addEventListener('click', () => {
+                const name = pinSelect.value;
+                if (!name) return;
+                if (this.state.pinnedPresets.includes(name)) {
+                    if (typeof showToast === 'function') {
+                        showToast('📌', t('rpcOrchestrator.alreadyPinnedToast') || 'This preset is already pinned.', 'warning');
+                    }
+                    return;
+                }
+                if (this.state.pinnedPresets.length >= (this.state.maxPinnedPresets || 4)) {
+                    if (typeof showToast === 'function') {
+                        showToast('⚠️', (t('rpcOrchestrator.maxPinnedToast') || 'Maximum of {max} pinned presets reached.').replace('{max}', String(this.state.maxPinnedPresets || 4)), 'warning');
+                    }
+                    return;
+                }
+                ipcRenderer.send('toggle-pinned-preset', name);
+                pinSelect.value = '';
+            });
+        }
+
+        this.render();
+    },
+
+    applyInitialData(data) {
+        this.init();
+        if (data?.prioritySettings?.order && Array.isArray(data.prioritySettings.order)) {
+            this.state.priorityOrder = data.prioritySettings.order;
+        }
+        if (data?.multiRpcSettings) {
+            this.state.multiRpcEnabled = !!data.multiRpcSettings.enabled;
+            this.state.pinnedPresets = Array.isArray(data.multiRpcSettings.pinnedPresets)
+                ? [...data.multiRpcSettings.pinnedPresets]
+                : [];
+        }
+        this.render();
+        this.queryState();
+    },
+
+    updateFromMain(payload) {
+        this.init();
+        const prevMulti = this.state.multiRpcEnabled;
+        const prevPinnedJson = JSON.stringify(this.state.pinnedPresets);
+        if (payload && typeof payload === 'object') {
+            this.state = {
+                ...this.state,
+                ...payload,
+                priorityOrder: Array.isArray(payload.priorityOrder) ? payload.priorityOrder : this.state.priorityOrder,
+                pinnedPresets: Array.isArray(payload.pinnedPresets) ? payload.pinnedPresets : this.state.pinnedPresets,
+                slots: Array.isArray(payload.slots) ? payload.slots : [],
+                sourceStates: payload.sourceStates || {}
+            };
+        }
+        this.render();
+        if ((prevMulti !== this.state.multiRpcEnabled || prevPinnedJson !== JSON.stringify(this.state.pinnedPresets)) &&
+            typeof renderPresets === 'function' && Array.isArray(localPresets)) {
+            renderPresets(localPresets);
+        }
+    },
+
+    queryState() {
+        ipcRenderer.send('get-rpc-orchestrator-state');
+    },
+
+    isMultiEnabled() {
+        return !!this.state.multiRpcEnabled;
+    },
+
+    isPresetPinned(name) {
+        return Array.isArray(this.state.pinnedPresets) && this.state.pinnedPresets.includes(name);
+    },
+
+    movePriorityItem(index, delta) {
+        const order = [...this.state.priorityOrder];
+        const target = index + delta;
+        if (target < 0 || target >= order.length) return;
+        const [item] = order.splice(index, 1);
+        order.splice(target, 0, item);
+        this.state.priorityOrder = order;
+        this.render();
+        ipcRenderer.send('update-priority-order', order);
+    },
+
+    reorderByKeys(fromKey, toKey) {
+        if (!fromKey || !toKey || fromKey === toKey) return;
+        const order = [...this.state.priorityOrder];
+        const fromIdx = order.indexOf(fromKey);
+        const toIdx = order.indexOf(toKey);
+        if (fromIdx === -1 || toIdx === -1) return;
+        const [moved] = order.splice(fromIdx, 1);
+        order.splice(toIdx, 0, moved);
+        this.state.priorityOrder = order;
+        this.render();
+        ipcRenderer.send('update-priority-order', order);
+    },
+
+    getActivityTypeLabel(type) {
+        const n = Number(type ?? 0);
+        if (n === 1) return t('rpcOrchestrator.typeStreaming') || 'Streaming';
+        if (n === 2) return t('rpcOrchestrator.typeListening') || 'Listening';
+        if (n === 3) return t('rpcOrchestrator.typeWatching') || 'Watching';
+        if (n === 5) return t('rpcOrchestrator.typeCompeting') || 'Competing';
+        return t('rpcOrchestrator.typePlaying') || 'Playing';
+    },
+
+    formatClientIdLabel(rawClientId, { fallbackGlobal = false } = {}) {
+        if (!rawClientId) {
+            return fallbackGlobal
+                ? (t('presets.globalDefault') || 'Global Default')
+                : (t('rpcOrchestrator.noClientId') || 'No Client ID');
+        }
+        const match = Array.isArray(identities)
+            ? identities.find(i => String(i.clientId) === String(rawClientId) || String(i.id) === String(rawClientId))
+            : null;
+        if (match && match.name) {
+            return match.name;
+        }
+        const s = String(rawClientId);
+        return s.length > 10 ? `ID ••••${s.slice(-6)}` : s;
+    },
+
+    getSlotStatusBadge(slot) {
+        const state = slot.connectionState || slot.status;
+        if (state === 'conflict') {
+            return { cls: 'is-conflict', text: t('rpcOrchestrator.statusConflict') || 'Conflict' };
+        }
+        if (state === 'type_conflict') {
+            return { cls: 'is-standby', text: t('rpcOrchestrator.statusTypeConflict') || 'Same Type' };
+        }
+        if (state === 'missing_client_id') {
+            return { cls: 'is-conflict', text: t('rpcOrchestrator.statusMissingId') || 'No Client ID' };
+        }
+        if (state === 'limit') {
+            return { cls: 'is-standby', text: t('rpcOrchestrator.statusLimit') || 'Slot Limit' };
+        }
+        if (state === 'connecting') {
+            return { cls: 'is-connecting', text: t('rpcOrchestrator.statusConnecting') || 'Connecting' };
+        }
+        if (state === 'error') {
+            return { cls: 'is-conflict', text: t('rpcOrchestrator.statusError') || 'Error' };
+        }
+        if (state === 'standby') {
+            return { cls: 'is-standby', text: t('rpcOrchestrator.statusStandby') || 'Standby' };
+        }
+        return { cls: 'is-active', text: t('rpcOrchestrator.statusActive') || 'Active' };
+    },
+
+    render() {
+        this.init();
+        const priorityList = document.getElementById('rpcPriorityList');
+        const multiToggle = document.getElementById('rpcMultiEnabledToggle');
+        const slotsBadge = document.getElementById('rpcActiveSlotsBadge');
+        const slotsList = document.getElementById('rpcActiveSlotsList');
+        const subTabBadge = document.getElementById('rpcMultiSubTabBadge');
+        const pinnedCard = document.getElementById('rpcPinnedPresetsCard');
+        const pinSelect = document.getElementById('rpcPinnedPresetSelect');
+        const pinBtn = document.getElementById('rpcPinPresetBtn');
+        const pinnedList = document.getElementById('rpcPinnedPresetsList');
+
+        const activeSlotsCount = this.state.slots.filter(s => s.status === 'active').length;
+
+        if (multiToggle && document.activeElement !== multiToggle) {
+            multiToggle.checked = !!this.state.multiRpcEnabled;
+        }
+
+        if (slotsBadge) {
+            slotsBadge.textContent = `${activeSlotsCount} / ${this.state.maxSlots || 5}`;
+        }
+
+        if (subTabBadge) {
+            if (this.state.multiRpcEnabled && activeSlotsCount > 0) {
+                subTabBadge.style.display = 'inline-flex';
+                subTabBadge.textContent = `${activeSlotsCount}`;
+            } else {
+                subTabBadge.style.display = 'none';
+            }
+        }
+
+        // 1. Render Priority Order List
+        if (priorityList) {
+            priorityList.innerHTML = '';
+            this.state.priorityOrder.forEach((key, index) => {
+                const meta = RPC_SOURCE_META[key];
+                if (!meta) return;
+                const slot = this.state.slots.find(s => s.sourceKey === key);
+                const isLive = !!this.state.sourceStates[key]?.active;
+
+                let statusHtml = '';
+                if (slot) {
+                    const badge = this.getSlotStatusBadge(slot);
+                    statusHtml = `<span class="rpc-status-pill ${badge.cls}">${escapeHtml(badge.text)}</span>`;
+                } else if (isLive) {
+                    statusHtml = `<span class="rpc-status-pill is-active">${escapeHtml(t('rpcOrchestrator.statusActive') || 'Active')}</span>`;
+                } else {
+                    statusHtml = `<span class="rpc-status-pill is-idle">${escapeHtml(t('rpcOrchestrator.statusIdle') || 'Idle')}</span>`;
+                }
+
+                const item = document.createElement('div');
+                item.className = `rpc-priority-item ${isLive ? 'is-live' : ''}`;
+                item.draggable = true;
+                item.dataset.sourceKey = key;
+
+                item.innerHTML = `
+                    <span class="rpc-drag-handle" title="${escapeHtml(t('rpcOrchestrator.dragHint') || 'Drag to reorder')}">⋮⋮</span>
+                    <span class="rpc-rank-badge">#${index + 1}</span>
+                    <span class="rpc-source-icon">${meta.icon}</span>
+                    <div class="rpc-source-info">
+                        <div class="rpc-source-name">${escapeHtml(t(meta.nameKey) || meta.fallbackName)}</div>
+                        <div class="rpc-source-desc">${escapeHtml(t(meta.descKey) || meta.fallbackDesc)}</div>
+                    </div>
+                    ${statusHtml}
+                    <div class="rpc-order-btns">
+                        <button type="button" class="rpc-order-btn" data-dir="-1" ${index === 0 ? 'disabled' : ''} title="${escapeHtml(t('rpcOrchestrator.moveUp') || 'Move up')}">▲</button>
+                        <button type="button" class="rpc-order-btn" data-dir="1" ${index === this.state.priorityOrder.length - 1 ? 'disabled' : ''} title="${escapeHtml(t('rpcOrchestrator.moveDown') || 'Move down')}">▼</button>
+                    </div>
+                `;
+
+                const upBtn = item.querySelector('[data-dir="-1"]');
+                const downBtn = item.querySelector('[data-dir="1"]');
+                if (upBtn) upBtn.addEventListener('click', () => this.movePriorityItem(index, -1));
+                if (downBtn) downBtn.addEventListener('click', () => this.movePriorityItem(index, 1));
+
+                item.addEventListener('dragstart', (e) => {
+                    this.dragSourceKey = key;
+                    item.classList.add('dragging');
+                    try { e.dataTransfer.effectAllowed = 'move'; } catch (_) {}
+                });
+                item.addEventListener('dragend', () => {
+                    this.dragSourceKey = null;
+                    item.classList.remove('dragging');
+                    priorityList.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
+                });
+                item.addEventListener('dragover', (e) => {
+                    e.preventDefault();
+                    if (this.dragSourceKey && this.dragSourceKey !== key) {
+                        item.classList.add('drag-over');
+                    }
+                });
+                item.addEventListener('dragleave', () => {
+                    item.classList.remove('drag-over');
+                });
+                item.addEventListener('drop', (e) => {
+                    e.preventDefault();
+                    item.classList.remove('drag-over');
+                    if (this.dragSourceKey && this.dragSourceKey !== key) {
+                        this.reorderByKeys(this.dragSourceKey, key);
+                    }
+                });
+
+                priorityList.appendChild(item);
+            });
+        }
+
+        // 2. Render Live Slots List
+        if (slotsList) {
+            slotsList.innerHTML = '';
+            if (this.state.slots.length === 0) {
+                slotsList.innerHTML = `<div class="rpc-empty-slots">${escapeHtml(t('rpcOrchestrator.noActiveSlots') || 'No active Rich Presence sources right now.')}</div>`;
+            } else {
+                this.state.slots.forEach(slot => {
+                    const baseKey = slot.isExtraPreset ? 'manualPreset' : slot.sourceKey;
+                    const meta = RPC_SOURCE_META[baseKey] || { icon: '📌', fallbackName: slot.sourceKey };
+                    const badge = this.getSlotStatusBadge(slot);
+                    const roleText = slot.isPrimary
+                        ? (t('rpcOrchestrator.rolePrimary') || 'Primary')
+                        : (slot.isExtraPreset ? (t('rpcOrchestrator.rolePinned') || 'Pinned') : (t('rpcOrchestrator.roleSecondary') || 'Extra'));
+                    const typeLabel = this.getActivityTypeLabel(slot.activityType);
+                    const clientLabel = this.formatClientIdLabel(slot.clientId);
+                    let conflictHtml = '';
+                    if (slot.status === 'conflict' && slot.conflictWith) {
+                        conflictHtml = `<div class="rpc-slot-conflict-msg">⚠️ ${escapeHtml((t('rpcOrchestrator.conflictDetail') || 'Shares Client ID with "{name}"').replace('{name}', slot.conflictWith))}</div>`;
+                    } else if (slot.status === 'type_conflict' && slot.conflictWith) {
+                        conflictHtml = `<div class="rpc-slot-type-conflict-msg">⚠️ ${escapeHtml((t('rpcOrchestrator.typeConflictDetail') || 'Same type ({type}) as "{name}" — Discord only shows 1 per type').replace('{type}', typeLabel).replace('{name}', slot.conflictWith))}</div>`;
+                    }
+
+                    const card = document.createElement('div');
+                    card.className = `rpc-slot-card ${slot.isPrimary ? 'is-primary' : ''} ${slot.status === 'conflict' || slot.status === 'missing_client_id' ? 'is-conflict' : ''} ${slot.status === 'type_conflict' ? 'is-type-conflict' : ''}`;
+                    card.innerHTML = `
+                        <div class="rpc-slot-icon">${slot.isExtraPreset ? '📌' : meta.icon}</div>
+                        <div class="rpc-slot-body">
+                            <div class="rpc-slot-top">
+                                <span class="rpc-slot-title">${escapeHtml(slot.presetName || slot.label || meta.fallbackName)}</span>
+                                <span class="rpc-role-pill ${slot.isPrimary ? 'is-primary' : ''}">${escapeHtml(roleText)}</span>
+                                <span class="rpc-type-pill">${escapeHtml(typeLabel)}</span>
+                            </div>
+                            <div class="rpc-slot-sub">${escapeHtml(clientLabel)}</div>
+                            ${conflictHtml}
+                        </div>
+                        <span class="rpc-status-pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+                    `;
+                    slotsList.appendChild(card);
+                });
+            }
+        }
+
+        // 3. Render Pinned Presets Card
+        if (pinnedCard) {
+            pinnedCard.classList.toggle('rpc-card-dimmed', !this.state.multiRpcEnabled);
+        }
+        if (pinSelect) {
+            const currentVal = pinSelect.value;
+            let opts = `<option value="">${escapeHtml(t('rpcOrchestrator.selectPresetPlaceholder') || '-- Select a preset --')}</option>`;
+            if (Array.isArray(localPresets)) {
+                localPresets.forEach(p => {
+                    const typeLabel = this.getActivityTypeLabel(p.type);
+                    const profileLabel = this.formatClientIdLabel(p.clientId || '', { fallbackGlobal: true });
+                    const pinnedMark = this.state.pinnedPresets.includes(p.name) ? ' 📌' : '';
+                    opts += `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)} — ${escapeHtml(typeLabel)} • ${escapeHtml(profileLabel)}${pinnedMark}</option>`;
+                });
+            }
+            pinSelect.innerHTML = opts;
+            pinSelect.value = currentVal;
+            pinSelect.disabled = !this.state.multiRpcEnabled;
+        }
+        if (pinBtn) {
+            pinBtn.disabled = !this.state.multiRpcEnabled;
+        }
+
+        if (pinnedList) {
+            pinnedList.innerHTML = '';
+            if (!this.state.pinnedPresets || this.state.pinnedPresets.length === 0) {
+                pinnedList.innerHTML = `<div class="rpc-empty-slots">${escapeHtml(t('rpcOrchestrator.noPinnedPresets') || 'No extra pinned presets yet.')}</div>`;
+            } else {
+                this.state.pinnedPresets.forEach(name => {
+                    const preset = Array.isArray(localPresets) ? localPresets.find(p => p.name === name) : null;
+                    const subText = preset
+                        ? `${this.getActivityTypeLabel(preset.type)} • ${this.formatClientIdLabel(preset.clientId || '', { fallbackGlobal: true })}`
+                        : (t('rpcOrchestrator.presetMissing') || 'Preset not found');
+                    const row = document.createElement('div');
+                    row.className = 'rpc-pinned-item';
+                    row.innerHTML = `
+                        <span class="rpc-pinned-icon">📌</span>
+                        <div class="rpc-pinned-info">
+                            <div class="rpc-pinned-name">${escapeHtml(name)}</div>
+                            <div class="rpc-pinned-sub">${escapeHtml(subText)}</div>
+                        </div>
+                        <button type="button" class="rpc-unpin-btn" title="${escapeHtml(t('rpcOrchestrator.unpinTooltip') || 'Remove')}">✕</button>
+                    `;
+                    row.querySelector('.rpc-unpin-btn').addEventListener('click', () => {
+                        ipcRenderer.send('toggle-pinned-preset', name);
+                    });
+                    pinnedList.appendChild(row);
+                });
+            }
+        }
+    }
+};
+
+window.RpcOrchestratorUI = RpcOrchestratorUI;
+
+ipcRenderer.on('rpc-orchestrator-state', (event, payload) => {
+    RpcOrchestratorUI.updateFromMain(payload);
 });

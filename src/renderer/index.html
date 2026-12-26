@@ -12,6 +12,7 @@
   <meta property="og:description" content="Premium Discord Rich Presence Manager">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="ui-ux-pro.css">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&display=swap" media="print" onload="this.media='all'">
 </head>
 
 <body>
@@ -48,7 +49,7 @@
         <img class="sidebar-logo-img" id="sidebarLogo" src="" alt="Solari Logo">
         <div class="sidebar-brand-text">
           <div class="sidebar-brand-name">Solari</div>
-          <div class="sidebar-brand-version" id="appVersionHeader">v2.0.2</div>
+          <div class="sidebar-brand-version" id="appVersionHeader">v2.1.0</div>
         </div>
         <button class="sidebar-pin-btn" id="sidebarPinBtn" title="Fixar Sidebar" aria-label="Fixar Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -635,6 +636,70 @@
         <div id="plugins-tab" class="tab-content">
           <div class="plugins-tab-wrapper">
 
+            <!-- ===== DISCORD RUNTIME DETECTION & LOADER SWITCHER (dev preview only) ===== -->
+            <div id="loader-switcher-shell" class="loader-switcher-shell" style="display: none;">
+              <div id="discord-env-bar" class="discord-env-bar env-checking">
+                <div class="discord-env-left">
+                  <div class="discord-env-icon" id="discord-env-icon">🔍</div>
+                  <div class="discord-env-info">
+                    <div class="discord-env-title-row">
+                      <span class="discord-env-label" data-i18n="loaderUI.detectedLabel">Cliente Discord detectado</span>
+                      <span class="discord-env-badge" id="discord-env-badge" data-i18n="loaderUI.detecting">Verificando...</span>
+                      <span class="discord-env-flavor" id="discord-env-flavor" style="display: none;"></span>
+                    </div>
+                    <div class="discord-env-meta" id="discord-env-meta" data-i18n="loaderUI.detectingDesc">Identificando automaticamente se você está no Discord Legado (Electron) ou Project Phoenix (Rust)...</div>
+                  </div>
+                </div>
+                <div class="discord-env-right">
+                  <span id="discord-env-dual-pill" class="discord-env-dual-pill" style="display: none;" data-i18n="loaderUI.dualInstalled">Legado + Phoenix instalados</span>
+                  <button id="loader-env-refresh-btn" class="loader-env-refresh-btn" data-i18n-title="loaderUI.redetectTitle" title="Re-detectar Discord">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                      <polyline points="23 4 23 10 17 10"></polyline>
+                      <polyline points="1 20 1 14 7 14"></polyline>
+                      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                    </svg>
+                    <span data-i18n="loaderUI.redetect">Re-detectar</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="plugins-loader-tabs" class="plugins-loader-tabs" role="tablist" aria-label="Discord Plugin Loaders">
+                <button id="loader-tab-betterdiscord" class="loader-tab-btn active" role="tab" aria-selected="true" data-loader="betterdiscord">
+                  <span class="loader-tab-icon">🧩</span>
+                  <span class="loader-tab-copy">
+                    <span class="loader-tab-title">BetterDiscord</span>
+                    <span class="loader-tab-sub" data-i18n="loaderUI.bdSub">Discord Legado (Electron)</span>
+                  </span>
+                  <span id="loader-tab-bd-pill" class="loader-tab-pill pill-checking" data-i18n="loaderUI.checking">Verificando</span>
+                </button>
+
+                <button id="loader-tab-sunbird" class="loader-tab-btn" role="tab" aria-selected="false" data-loader="sunbird">
+                  <span class="loader-tab-icon">🔥</span>
+                  <span class="loader-tab-copy">
+                    <span class="loader-tab-title">Sunbird <span class="loader-beta-chip">BETA</span></span>
+                    <span class="loader-tab-sub" data-i18n="loaderUI.sbSub">Project Phoenix (Rust)</span>
+                  </span>
+                  <span id="loader-tab-sb-pill" class="loader-tab-pill pill-checking" data-i18n="loaderUI.checking">Verificando</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- ===== LOADER PANEL 1: BETTERDISCORD (LEGACY) ===== -->
+            <div id="loader-panel-betterdiscord" class="loader-panel active" role="tabpanel">
+              <!-- Lock Banner (shown when Phoenix or no compatible Discord is active) -->
+              <div id="bd-loader-locked-banner" class="loader-locked-banner" style="display: none;">
+                <div class="loader-locked-icon">🔒</div>
+                <div class="loader-locked-text">
+                  <strong id="bd-loader-locked-title" data-i18n="loaderUI.bdLockedTitle">BetterDiscord bloqueado para o Discord atual</strong>
+                  <p id="bd-loader-locked-desc" data-i18n="loaderUI.bdLockedDesc">O Solari detectou que seu Discord está no Project Phoenix (Rust). O BetterDiscord funciona apenas no Discord Legado (Electron).</p>
+                </div>
+                <button id="bd-jump-to-supported-btn" class="loader-locked-jump-btn">
+                  <span>🔥</span> <span data-i18n="loaderUI.goToSunbird">Ir para Sunbird</span>
+                </button>
+              </div>
+
+              <div id="bd-loader-interactive-area" class="loader-interactive-area">
+
             <!-- BetterDiscord Warning Banners (hidden by default) -->
             <div id="bd-warning-not-installed" class="bd-warning-banner bd-warning-red" style="display: none;">
               <div class="bd-warning-icon">🚫</div>
@@ -915,6 +980,111 @@
               <!-- Plugin cards will be rendered dynamically -->
             </div>
 
+              </div><!-- /#bd-loader-interactive-area -->
+            </div><!-- /#loader-panel-betterdiscord -->
+
+            <!-- ===== LOADER PANEL 2: SUNBIRD (PROJECT PHOENIX) ===== -->
+            <div id="loader-panel-sunbird" class="loader-panel" role="tabpanel" style="display: none;">
+              <!-- Lock Banner (shown when Legacy Discord or no compatible Discord is active) -->
+              <div id="sb-loader-locked-banner" class="loader-locked-banner" style="display: none;">
+                <div class="loader-locked-icon">🔒</div>
+                <div class="loader-locked-text">
+                  <strong id="sb-loader-locked-title" data-i18n="loaderUI.sbLockedTitle">Sunbird bloqueado para o Discord atual</strong>
+                  <p id="sb-loader-locked-desc" data-i18n="loaderUI.sbLockedDesc">O Solari detectou que você está no Discord Legado (Electron). O Sunbird funciona apenas no Discord Project Phoenix (Rust).</p>
+                </div>
+                <button id="sb-jump-to-supported-btn" class="loader-locked-jump-btn">
+                  <span>🧩</span> <span data-i18n="loaderUI.goToBD">Ir para BetterDiscord</span>
+                </button>
+              </div>
+
+              <div id="sb-loader-interactive-area" class="loader-interactive-area">
+                <!-- Sunbird Hero Card -->
+                <div class="sb-hero-card">
+                  <div class="sb-hero-glow"></div>
+                  <div class="sb-hero-header">
+                    <div class="sb-hero-icon">🔥</div>
+                    <div class="sb-hero-info">
+                      <div class="sb-hero-title-row">
+                        <h3>Sunbird</h3>
+                        <span class="sb-badge-phoenix" data-i18n="loaderUI.sbBadge">Phoenix • Beta</span>
+                      </div>
+                      <p data-i18n="loaderUI.sbHeroDesc">Plataforma de plugins nativa para o Discord Project Phoenix (Rust / GPUI), com execução sandboxed em QuickJS e WebAssembly.</p>
+                      <div class="sb-hero-path-row" id="sb-path-info" style="display: none;">
+                        <span class="sb-meta-chip" id="sb-install-path-chip"></span>
+                        <span class="sb-meta-chip" id="sb-version-chip" style="display: none;"></span>
+                        <span class="sb-meta-chip sb-meta-chip-latest" id="sb-latest-version-chip" style="display: none;"></span>
+                        <span class="sb-meta-chip sb-meta-chip-verified" id="sb-sha-chip" data-i18n="loaderUI.sbShaVerifiedChip">SHA-256 verificado</span>
+                      </div>
+                      <div class="sb-hero-path-row" id="sb-release-info-row" style="display: none;">
+                        <span class="sb-meta-chip sb-meta-chip-latest" id="sb-remote-tag-chip"></span>
+                        <span class="sb-meta-chip sb-meta-chip-verified" data-i18n="loaderUI.sbShaVerifiedChip">SHA-256 verificado</span>
+                      </div>
+                    </div>
+                    <div class="bd-manager-runtime-status" id="sb-status-indicator">
+                      <div class="bd-manager-runtime-dot" id="sb-status-dot"></div>
+                      <span class="bd-manager-runtime-text" id="sb-status-text" data-i18n="loaderUI.sbNotInstalled">Não instalado</span>
+                    </div>
+                  </div>
+                  <div class="sb-hero-actions">
+                    <button id="sb-install-btn" class="sb-action-btn sb-action-primary">
+                      <span>⚡</span> <span id="sb-install-btn-label" data-i18n="loaderUI.sbAutoInstallBtn">Instalar Automático</span>
+                    </button>
+                    <button id="sb-launch-btn" class="sb-action-btn" disabled>
+                      <span>🚀</span> <span data-i18n="loaderUI.sbLaunchBtn">Abrir Sunbird</span>
+                    </button>
+                    <button id="sb-open-folder-btn" class="sb-action-btn" disabled>
+                      <span>📁</span> <span data-i18n="loaderUI.sbOpenFolderBtn">Abrir Pasta</span>
+                    </button>
+                    <button id="sb-uninstall-btn" class="sb-action-btn sb-action-danger" style="display: none;" disabled>
+                      <span>🗑️</span> <span data-i18n="loaderUI.sbUninstallBtn">Desinstalar</span>
+                    </button>
+                    <button id="sb-download-btn" class="sb-action-btn">
+                      <span>⬇️</span> <span data-i18n="loaderUI.sbDownloadBtn">Baixar Manualmente</span>
+                    </button>
+                    <button id="sb-refresh-btn" class="bd-manager-refresh-btn" data-i18n-title="loaderUI.redetectTitle" title="Verificar Sunbird">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                        <polyline points="23 4 23 10 17 10"></polyline>
+                        <polyline points="1 20 1 14 7 14"></polyline>
+                        <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- HTTP Bridge Status Card -->
+                <div class="sb-bridge-card" id="sb-bridge-card">
+                  <div class="sb-bridge-icon">🌉</div>
+                  <div class="sb-bridge-info">
+                    <div class="sb-bridge-title-row">
+                      <strong id="sb-bridge-title" data-i18n="loaderUI.sbBridgeTitle">Solari HTTP Bridge (127.0.0.1:6464)</strong>
+                      <span class="sb-bridge-pill" id="sb-bridge-pill" data-i18n="loaderUI.sbBridgeOnline">Online</span>
+                    </div>
+                    <p id="sb-bridge-desc" data-i18n="loaderUI.sbBridgeDesc">Bridge HTTP local ativa na mesma porta do WebSocket (sem quebrar o BetterDiscord). No Sunbird, instale o piloto solari-manager.js via Configurações → Plugins → Install from file.</p>
+                  </div>
+                </div>
+
+                <!-- Sunbird Section Header -->
+                <div class="plugins-store-header sb-section-header">
+                  <div class="plugins-store-title-wrapper">
+                    <div class="plugins-store-icon sb-store-icon">🦅</div>
+                    <div class="plugins-store-title">
+                      <div style="display: flex; align-items: center; gap: 8px;">
+                        <h2 class="sb-title-gradient" data-i18n="loaderUI.sbCatalogTitle">Plugins para Sunbird</h2>
+                      </div>
+                      <div class="plugins-subtitle-pill">
+                        <p class="hint" data-i18n="loaderUI.sbCatalogSubtitle">Roadmap de compatibilidade dos plugins Solari no Project Phoenix</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Sunbird Roadmap Grid -->
+                <div id="sb-plugins-grid" class="sb-plugins-grid">
+                  <!-- Populated dynamically by PluginsTabManager.renderSunbirdCatalog() -->
+                </div>
+              </div><!-- /#sb-loader-interactive-area -->
+            </div><!-- /#loader-panel-sunbird -->
+
           </div><!-- /.plugins-tab-wrapper -->
         </div><!-- /#plugins-tab .tab-content -->
 
@@ -927,9 +1097,7 @@
                 <div class="settings-icon-box" id="ext-status-icon-box"
                   style="background: rgba(14, 165, 233, 0.15); color: #0ea5e9;">🧩</div>
                 <div class="settings-info">
-                  <h3 id="ext-status-title"
-                    style="background: var(--text-gradient, linear-gradient(135deg, #fff, #a1a1aa)); -webkit-background-clip: text; background-clip: text; color: transparent;"
-                    data-i18n="extensionTab.title">
+                  <h3 id="ext-status-title" data-i18n="extensionTab.title">
                     Extensão de Navegador
                   </h3>
                   <p id="ext-status-desc" data-i18n="extensionTab.statusDisconnected">
@@ -941,6 +1109,70 @@
                     <span class="bd-status-dot"></span>
                     <span class="bd-status-text" data-i18n="app.disconnected">Desconectado</span>
                   </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Outdated Extension Upgrade Banner (shown when version < 2.3.0) -->
+            <div id="ext-outdated-banner" class="ext-outdated-banner" style="display: none;">
+              <div class="ext-outdated-icon">✨</div>
+              <div class="ext-outdated-info">
+                <strong data-i18n="extensionTab.outdatedTitle">Nova versão da extensão disponível</strong>
+                <p id="ext-outdated-desc" data-i18n="extensionTab.outdatedDesc">Atualize a Solari Media para v2.3.0+ para liberar capas reais, botões clicáveis e controles remotos. A compatibilidade básica continua ativa.</p>
+              </div>
+              <button class="btn-modern btn-gradient ext-outdated-btn" id="ext-update-store-btn" data-i18n="extensionTab.outdatedBtn">
+                Atualizar Extensão
+              </button>
+            </div>
+
+            <!-- Now Playing Hero Mini-Player Card (shown when connected) -->
+            <div id="ext-now-playing-card" class="settings-card ext-now-playing-card" style="display: none;">
+              <div id="ext-np-accent" class="ext-np-accent"></div>
+              <div class="ext-np-body">
+                <div class="ext-np-main-row">
+                  <div id="ext-np-thumb-wrap" class="ext-np-thumb-wrap">
+                    <img id="ext-np-thumb" class="ext-np-thumb" alt="Media cover" style="display: none;">
+                    <div id="ext-np-icon" class="ext-np-icon">🌐</div>
+                  </div>
+                  <div class="ext-np-meta">
+                    <div class="ext-np-top-line">
+                      <span id="ext-np-platform" class="ext-np-platform" data-i18n="extensionTab.nowPlayingTitle">Reproduzindo Agora</span>
+                      <span id="ext-np-state" class="ext-np-state" style="display: none;"></span>
+                    </div>
+                    <div id="ext-np-title" class="ext-np-title" data-i18n="extensionTab.nowPlayingIdle">Nenhuma mídia ativa no momento</div>
+                    <div id="ext-np-subtitle" class="ext-np-subtitle" data-i18n="extensionTab.nowPlayingIdleDesc">Abra um vídeo, música ou live no navegador para controlar por aqui.</div>
+                    <div id="ext-np-notice" class="ext-np-notice" style="display: none;"></div>
+                  </div>
+                  <div class="ext-np-side-actions">
+                    <button type="button" class="ext-icon-btn" id="ext-np-focus-btn" data-i18n-attr="title" data-i18n="extensionTab.btnFocusTab" title="Ir para a aba" style="display: none;">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+                    </button>
+                    <button type="button" class="ext-icon-btn" id="ext-np-hide-btn" data-i18n-attr="title" data-i18n="extensionTab.btnHideTab" title="Ocultar esta aba" style="display: none;">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Progress bar & Remote playback controls -->
+                <div class="ext-np-footer">
+                  <div id="ext-np-progress" class="ext-np-progress" style="display: none;">
+                    <span id="ext-np-elapsed" class="ext-np-time">0:00</span>
+                    <div class="ext-np-progress-track">
+                      <div id="ext-np-fill" class="ext-np-progress-fill"></div>
+                    </div>
+                    <span id="ext-np-duration" class="ext-np-time">0:00</span>
+                  </div>
+                  <div id="ext-np-controls" class="ext-np-controls" style="display: none;">
+                    <button type="button" class="ext-ctrl-btn" id="ext-np-prev" data-i18n-attr="title" data-i18n="extensionTab.btnPrev" title="Anterior">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+                    </button>
+                    <button type="button" class="ext-ctrl-btn ext-ctrl-primary" id="ext-np-playpause" data-i18n-attr="title" data-i18n="extensionTab.btnPlayPause" title="Reproduzir / Pausar">
+                      <svg id="ext-np-playpause-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                    </button>
+                    <button type="button" class="ext-ctrl-btn" id="ext-np-next" data-i18n-attr="title" data-i18n="extensionTab.btnNext" title="Próximo">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -960,8 +1192,7 @@
                   <li data-i18n="extensionTab.step1">Instale a extensão oficial do Solari na Chrome Web Store.</li>
                   <li data-i18n="extensionTab.step2">Deixe a extensão ativada (ela se conectará ao Solari App
                     automaticamente).</li>
-                  <li data-i18n="extensionTab.step3">Abra qualquer vídeo ou stream no YouTube, Netflix, Twitch ou Prime
-                    Video.</li>
+                  <li data-i18n="extensionTab.step3">Abra qualquer vídeo, música ou stream no YouTube, YouTube Music, Netflix, Twitch ou Prime Video.</li>
                   <li data-i18n="extensionTab.step4">O status do seu Discord será atualizado em tempo real!</li>
                 </ol>
               </div>
@@ -975,129 +1206,176 @@
               </div>
             </div>
 
-            <!-- Main Layout Grid (2 columns) -->
-            <div class="settings-grid" id="ext-main-grid" style="display: none; margin-top: 20px;">
+            <!-- Main Layout Grid (balanced 2 columns) -->
+            <div class="ext-layout-grid" id="ext-main-grid" style="display: none; margin-top: 20px;">
 
-              <!-- COLUMN 1: GENERAL CONTROLS -->
-              <div class="settings-card">
-                <div class="settings-header">
-                  <div class="settings-icon-box" style="background: rgba(255,107,53, 0.15); color: #ff6b35;">⚙️</div>
-                  <div class="settings-info">
-                    <h3 data-i18n="extensionTab.controlsTitle">Controles Gerais</h3>
-                    <p data-i18n="extensionTab.controlsDesc">Ajuste o comportamento da extensão no navegador.</p>
+              <!-- COLUMN 1: GENERAL CONTROLS & MAPPINGS -->
+              <div class="ext-col-left">
+                <div class="settings-card">
+                  <div class="settings-header">
+                    <div class="settings-icon-box" style="background: rgba(255,107,53, 0.15); color: #ff6b35;">⚙️</div>
+                    <div class="settings-info">
+                      <h3 data-i18n="extensionTab.controlsTitle">Controles Gerais</h3>
+                      <p data-i18n="extensionTab.controlsDesc">Ajuste o comportamento da extensão no navegador.</p>
+                    </div>
+                  </div>
+                  <div class="settings-content">
+                    <!-- Tab Selection Mode -->
+                    <div class="settings-row">
+                      <div class="settings-row-label">
+                        <span data-i18n="extensionTab.labelTabMode">Modo de Seleção de Aba</span>
+                        <div>
+                          <span class="settings-row-desc" data-i18n="extensionTab.tabModeDesc">Escolha como a aba ativa será selecionada.</span>
+                        </div>
+                      </div>
+                      <select id="ext-tab-mode" class="form-select"
+                        style="width: auto; padding: 6px 14px; border-radius: 8px; background: var(--bg-hover); color: var(--text); border: 1px solid var(--border-default);">
+                        <option value="auto" data-i18n="extensionTab.modeAuto">Automático (Foco)</option>
+                        <option value="manual" data-i18n="extensionTab.modeManual">Manual (Lista)</option>
+                      </select>
+                    </div>
+
+                    <!-- Smart Auto Mode -->
+                    <div class="settings-row" id="ext-smart-auto-row">
+                      <div class="settings-row-label">
+                        <span data-i18n="extensionTab.labelSmartAuto">Auto Inteligente</span>
+                        <div>
+                          <span class="settings-row-desc" data-i18n="extensionTab.smartAutoDesc">Prioriza automaticamente a aba que está reproduzindo mídia.</span>
+                        </div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="ext-toggle-smart-auto" checked>
+                        <span class="slider round"></span>
+                      </label>
+                    </div>
+
+                    <!-- Incognito Mode (Privacy Masking) -->
+                    <div class="settings-row">
+                      <div class="settings-row-label">
+                        <span data-i18n="extensionTab.labelIncognito">Modo Incógnito (Privacidade)</span>
+                        <div>
+                          <span class="settings-row-desc" data-i18n="extensionTab.incognitoDesc">Oculta o que você está assistindo e exibe apenas "Navegando na web" no Discord.</span>
+                        </div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="ext-toggle-incognito">
+                        <span class="slider round"></span>
+                      </label>
+                    </div>
+
+                    <!-- Real Thumbnails on Discord -->
+                    <div class="settings-row">
+                      <div class="settings-row-label">
+                        <span data-i18n="extensionTab.labelThumbnails">Capas reais no Discord</span>
+                        <div>
+                          <span class="settings-row-desc" data-i18n="extensionTab.thumbnailsDesc">Usa a capa real do vídeo, música ou live quando disponível.</span>
+                        </div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="ext-toggle-thumbnails" checked>
+                        <span class="slider round"></span>
+                      </label>
+                    </div>
+
+                    <!-- Clickable Action Button -->
+                    <div class="settings-row">
+                      <div class="settings-row-label">
+                        <span data-i18n="extensionTab.labelButtons">Botão clicável no Discord</span>
+                        <div>
+                          <span class="settings-row-desc" data-i18n="extensionTab.buttonsDesc">Exibe um botão para abrir o vídeo, música ou stream diretamente.</span>
+                        </div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="ext-toggle-buttons" checked>
+                        <span class="slider round"></span>
+                      </label>
+                    </div>
+
+                    <!-- Platform Toggles -->
+                    <div style="margin-top: 20px; border-top: 1px solid var(--border-subtle); padding-top: 15px;">
+                      <h4
+                        style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin-bottom: 15px;"
+                        data-i18n="extensionTab.platformsTracking">
+                        Plataformas Monitoradas
+                      </h4>
+                      <!-- YouTube -->
+                      <div class="settings-row">
+                        <div class="settings-row-label ext-plat-row-label">
+                          <span class="ext-plat-badge youtube"><svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M22.5 7.4a2.8 2.8 0 0 0-2-2C18.8 5 12 5 12 5s-6.8 0-8.5.4a2.8 2.8 0 0 0-2 2C1 9.1 1 12 1 12s0 2.9.5 4.6a2.8 2.8 0 0 0 2 2C5.2 19 12 19 12 19s6.8 0 8.5-.4a2.8 2.8 0 0 0 2-2C23 14.9 23 12 23 12s0-2.9-.5-4.6z"/><path fill="#c40000" d="M9.8 15.2V8.8l5.7 3.2-5.7 3.2z"/></svg></span>
+                          <span>YouTube</span>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="ext-track-youtube" checked>
+                          <span class="slider round"></span>
+                        </label>
+                      </div>
+                      <!-- YouTube Music -->
+                      <div class="settings-row">
+                        <div class="settings-row-label ext-plat-row-label">
+                          <span class="ext-plat-badge youtubemusic"><svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="8.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path fill="#ffffff" d="M9.8 8.3v7.4l6.2-3.7-6.2-3.7z"/></svg></span>
+                          <span>YouTube Music</span>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="ext-track-youtubemusic" checked>
+                          <span class="slider round"></span>
+                        </label>
+                      </div>
+                      <!-- Netflix -->
+                      <div class="settings-row">
+                        <div class="settings-row-label ext-plat-row-label">
+                          <span class="ext-plat-badge netflix"><svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><rect x="4.5" y="1" width="4.5" height="22" fill="#b20710"/><rect x="15" y="1" width="4.5" height="22" fill="#b20710"/><polygon points="4.5,1 9,1 19.5,23 15,23" fill="#e50914"/></svg></span>
+                          <span>Netflix</span>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="ext-track-netflix" checked>
+                          <span class="slider round"></span>
+                        </label>
+                      </div>
+                      <!-- Twitch -->
+                      <div class="settings-row">
+                        <div class="settings-row-label ext-plat-row-label">
+                          <span class="ext-plat-badge twitch"><svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M4.2 1 2 4.8v14.8h5.2V23l3.6-3.4h3.5L21 13V1H4.2zm14.9 11.1-2.8 2.8h-4.1l-2.6 2.6v-2.6H6.1V2.9h13v9.2z"/><rect x="10.4" y="6.2" width="1.9" height="5" fill="#ffffff"/><rect x="14.9" y="6.2" width="1.9" height="5" fill="#ffffff"/></svg></span>
+                          <span>Twitch</span>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="ext-track-twitch" checked>
+                          <span class="slider round"></span>
+                        </label>
+                      </div>
+                      <!-- Prime Video -->
+                      <div class="settings-row">
+                        <div class="settings-row-label ext-plat-row-label">
+                          <span class="ext-plat-badge primevideo"><svg role="img" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill="#ffffff" d="M9 4.5v9.2l7.4-4.6L9 4.5z"/><path fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" d="M3.5 16.3c4.8 3.6 11.5 3.8 16.4.4"/><path fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M17.4 16l2.8.5-.9 2.7"/></svg></span>
+                          <span>Prime Video</span>
+                        </div>
+                        <label class="switch">
+                          <input type="checkbox" id="ext-track-primevideo" checked>
+                          <span class="slider round"></span>
+                        </label>
+                      </div>
+                    </div>
                   </div>
                 </div>
-                <div class="settings-content">
-                  <!-- Tab Selection Mode -->
-                  <div class="settings-row">
-                    <div class="settings-row-label">
-                      <span data-i18n="extensionTab.labelTabMode">Modo de Seleção de Aba</span>
-                      <div>
-                        <span class="settings-row-desc" data-i18n="extensionTab.tabModeDesc">Escolha como a aba ativa
-                          será selecionada.</span>
-                      </div>
-                    </div>
-                    <select id="ext-tab-mode" class="form-select"
-                      style="width: auto; padding: 6px 14px; border-radius: 8px; background: var(--bg-hover); color: var(--text); border: 1px solid var(--border-default);">
-                      <option value="auto" data-i18n="extensionTab.modeAuto">Automático (Foco)</option>
-                      <option value="manual" data-i18n="extensionTab.modeManual">Manual (Lista)</option>
-                    </select>
-                  </div>
 
-                  <!-- Incognito Mode tracking -->
-                  <div class="settings-row">
-                    <div class="settings-row-label">
-                      <span data-i18n="extensionTab.labelIncognito">Aba Anônima</span>
-                      <div>
-                        <span class="settings-row-desc" data-i18n="extensionTab.incognitoDesc">Permitir detecção de
-                          mídia em abas anônimas.</span>
-                      </div>
-                    </div>
-                    <label class="switch">
-                      <input type="checkbox" id="ext-toggle-incognito">
-                      <span class="slider round"></span>
-                    </label>
-                  </div>
-
-                  <!-- Platform Toggles -->
-                  <div style="margin-top: 20px; border-top: 1px solid var(--border-subtle); padding-top: 15px;">
-                    <h4
-                      style="font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-dim); margin-bottom: 15px;"
-                      data-i18n="extensionTab.platformsTracking">
-                      Plataformas Monitoradas
-                    </h4>
-                    <!-- YouTube -->
-                    <div class="settings-row">
-                      <div class="settings-row-label">
-                        <span>🎥 YouTube</span>
-                      </div>
-                      <label class="switch">
-                        <input type="checkbox" id="ext-track-youtube" checked>
-                        <span class="slider round"></span>
-                      </label>
-                    </div>
-                    <!-- YouTube Music -->
-                    <div class="settings-row">
-                      <div class="settings-row-label">
-                        <span>🎵 YouTube Music</span>
-                      </div>
-                      <label class="switch">
-                        <input type="checkbox" id="ext-track-youtubemusic" checked>
-                        <span class="slider round"></span>
-                      </label>
-                    </div>
-                    <!-- Netflix -->
-                    <div class="settings-row">
-                      <div class="settings-row-label">
-                        <span>🎬 Netflix</span>
-                      </div>
-                      <label class="switch">
-                        <input type="checkbox" id="ext-track-netflix" checked>
-                        <span class="slider round"></span>
-                      </label>
-                    </div>
-                    <!-- Twitch -->
-                    <div class="settings-row">
-                      <div class="settings-row-label">
-                        <span>🎮 Twitch</span>
-                      </div>
-                      <label class="switch">
-                        <input type="checkbox" id="ext-track-twitch" checked>
-                        <span class="slider round"></span>
-                      </label>
-                    </div>
-                    <!-- Prime Video -->
-                    <div class="settings-row">
-                      <div class="settings-row-label">
-                        <span>🍿 Prime Video</span>
-                      </div>
-                      <label class="switch">
-                        <input type="checkbox" id="ext-track-primevideo" checked>
-                        <span class="slider round"></span>
-                      </label>
+                <!-- Platform Mappings Card -->
+                <div class="settings-card">
+                  <div class="settings-header">
+                    <div class="settings-icon-box" style="background: rgba(96, 165, 250, 0.15); color: #60a5fa;">🔗</div>
+                    <div class="settings-info">
+                      <h3 data-i18n="extensionTab.mappingsTitle">Mapeamento de Mídia</h3>
+                      <p data-i18n="extensionTab.mappingsDesc">Configure o preset e o Client ID para cada plataforma.</p>
                     </div>
                   </div>
-                </div>
-              </div>
-
-              <!-- Platform Mappings Card -->
-              <div class="settings-card" style="margin-top: 20px;">
-                <div class="settings-header">
-                  <div class="settings-icon-box" style="background: rgba(96, 165, 250, 0.15); color: #60a5fa;">🔗</div>
-                  <div class="settings-info">
-                    <h3 data-i18n="extensionTab.mappingsTitle">Mapeamento de Mídia</h3>
-                    <p data-i18n="extensionTab.mappingsDesc">Configure o preset e o Client ID para cada plataforma.</p>
-                  </div>
-                </div>
-                <div class="settings-content" style="padding-top: 10px;">
-                  <div id="ext-mappings-container" class="ext-mappings-list" style="display: flex; flex-direction: column; gap: 15px;">
-                    <!-- Mappings will be rendered dynamically for the 4 platforms -->
+                  <div class="settings-content" style="padding-top: 10px;">
+                    <div id="ext-mappings-container" class="ext-mappings-list" style="display: flex; flex-direction: column; gap: 12px;">
+                      <!-- Mappings rendered dynamically for the 5 platforms -->
+                    </div>
                   </div>
                 </div>
               </div>
 
               <!-- COLUMN 2: ACTIVE TABS & STATS -->
-              <div style="display: flex; flex-direction: column; gap: 20px;">
+              <div class="ext-col-right">
                 <!-- ACTIVE TABS CARD -->
                 <div class="settings-card">
                   <div class="settings-header">
@@ -1107,7 +1385,7 @@
                       <p data-i18n="extensionTab.activeTabsDesc">Abas com mídia ativa identificadas pela extensão.</p>
                     </div>
                   </div>
-                  <div class="settings-content" style="padding: 10px 0;">
+                  <div class="settings-content" style="padding: 6px 0;">
                     <div id="ext-tabs-list-container" class="ext-tabs-list">
                       <!-- Dynamic active tabs list -->
                     </div>
@@ -1121,6 +1399,12 @@
                     <div class="settings-info">
                       <h3 data-i18n="extensionTab.statsTitle">Tempo de Exibição</h3>
                       <p data-i18n="extensionTab.statsDesc">Estatísticas de uso na sessão atual.</p>
+                    </div>
+                    <div class="ext-stats-header-actions">
+                      <span id="ext-stats-total" class="ext-stats-total-pill">0s</span>
+                      <button type="button" id="ext-reset-stats-btn" class="ext-stats-reset-btn" data-i18n-attr="title" data-i18n="extensionTab.resetStats" title="Resetar Estatísticas">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+                      </button>
                     </div>
                   </div>
                   <div class="settings-content">
@@ -1359,6 +1643,10 @@
             </button>
             <button class="rpc-sub-tab-btn" data-rpc-sub-tab="rpc-public-presets">
               <span>✨</span> <span data-i18n="rpcSubTabs.public">Presets Públicos</span>
+            </button>
+            <button class="rpc-sub-tab-btn" data-rpc-sub-tab="rpc-multi-priority">
+              <span>🎛️</span> <span data-i18n="rpcSubTabs.multiPriority">Prioridades & Multi-RPC</span>
+              <span id="rpcMultiSubTabBadge" class="rpc-subtab-badge" style="display: none;"></span>
             </button>
           </div>
 
@@ -1760,6 +2048,15 @@
                         data-i18n="presets.import">📥 Importar</button>
                     </div>
                   </div>
+                  <div id="presetEditingBar" class="preset-editing-bar" style="display: none;">
+                    <div class="preset-editing-info">
+                      <span class="preset-editing-dot"></span>
+                      <span class="preset-editing-label" data-i18n="presets.editingLabel">Editando:</span>
+                      <strong id="presetEditingName" class="preset-editing-name"></strong>
+                      <span id="presetUnsavedBadge" class="preset-unsaved-badge" style="display: none;" data-i18n="presets.unsavedChanges">não salvo</span>
+                    </div>
+                    <button type="button" id="clearSelectedPresetBtn" class="preset-editing-clear" data-i18n-title="presets.clearSelectionTooltip" title="Desselecionar preset (para criar um novo)">✕</button>
+                  </div>
                   <div class="preset-controls">
                     <input type="text" id="presetName" placeholder="Nome do Preset"
                       data-i18n-placeholder="presets.namePlaceholder" />
@@ -1853,6 +2150,84 @@
             </div>
             <div id="public-presets-grid" class="public-presets-grid" style="display: none;">
               <!-- Cards renderizados dinamicamente -->
+            </div>
+          </div>
+
+          <!-- Conteúdo: Prioridades & Multi-RPC -->
+          <div id="rpc-multi-priority-content" class="rpc-sub-tab-content" style="display: none;">
+            <div class="rpc-orch-grid">
+              <!-- LEFT COLUMN: SOURCE PRIORITY ORDER -->
+              <div class="rpc-orch-col">
+                <div class="settings-card">
+                  <div class="settings-header">
+                    <div class="settings-icon-box" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8;">📊</div>
+                    <div class="settings-info">
+                      <h3 data-i18n="rpcOrchestrator.priorityTitle">Ordem de Prioridade</h3>
+                      <p data-i18n="rpcOrchestrator.priorityDesc">Defina qual fonte tem preferência quando várias estão ativas ao mesmo tempo.</p>
+                    </div>
+                    <button type="button" id="rpcResetPriorityBtn" class="btn btn-small btn-secondary" style="margin-left: auto; white-space: nowrap;" data-i18n="rpcOrchestrator.resetBtn">Restaurar</button>
+                  </div>
+                  <div class="settings-content">
+                    <div id="rpcPriorityList" class="rpc-priority-list">
+                      <!-- Draggable ordered sources rendered dynamically -->
+                    </div>
+                    <div class="rpc-orch-note" data-i18n="rpcOrchestrator.priorityHint">
+                      No modo único, apenas a fonte ativa mais alta é exibida. No modo Multi-RPC, essa ordem decide quem vence caso duas fontes usem o mesmo Client ID.
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- RIGHT COLUMN: MULTI-RPC + PINNED PRESETS -->
+              <div class="rpc-orch-col">
+                <!-- MULTI-RPC MASTER & LIVE SLOTS -->
+                <div class="settings-card">
+                  <div class="settings-header">
+                    <div class="settings-icon-box" style="background: rgba(74, 222, 128, 0.15); color: #4ade80;">⚡</div>
+                    <div class="settings-info">
+                      <h3 data-i18n="rpcOrchestrator.multiTitle">Múltiplos Rich Presences</h3>
+                      <p data-i18n="rpcOrchestrator.multiDesc">Exiba várias atividades simultâneas no Discord ao mesmo tempo.</p>
+                    </div>
+                    <div class="rpc-orch-header-controls">
+                      <span id="rpcActiveSlotsBadge" class="rpc-slots-pill">0 / 5</span>
+                      <label class="switch" style="margin-left: 0;">
+                        <input type="checkbox" id="rpcMultiEnabledToggle">
+                        <span class="slider round"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="settings-content">
+                    <div class="rpc-orch-note rpc-orch-note-info" data-i18n="rpcOrchestrator.multiClientIdNote">
+                      O Discord exibe no máximo 1 presença simultânea por Tipo de Atividade (Jogando, Ouvindo, Assistindo, Competindo) e por Client ID (App Profile).
+                    </div>
+                    <div id="rpcActiveSlotsList" class="rpc-slots-list">
+                      <!-- Live active/conflict slots rendered dynamically -->
+                    </div>
+                  </div>
+                </div>
+
+                <!-- PINNED EXTRA MANUAL PRESETS -->
+                <div class="settings-card" id="rpcPinnedPresetsCard">
+                  <div class="settings-header">
+                    <div class="settings-icon-box" style="background: rgba(168, 85, 247, 0.15); color: #c084fc;">📌</div>
+                    <div class="settings-info">
+                      <h3 data-i18n="rpcOrchestrator.pinnedTitle">Presets Extras Simultâneos</h3>
+                      <p data-i18n="rpcOrchestrator.pinnedDesc">Fixe presets manuais extras para aparecerem juntos no Discord quando o Multi-RPC estiver ativo.</p>
+                    </div>
+                  </div>
+                  <div class="settings-content">
+                    <div class="rpc-pinned-row">
+                      <select id="rpcPinnedPresetSelect" class="form-select">
+                        <option value="">-- Selecione um preset --</option>
+                      </select>
+                      <button type="button" id="rpcPinPresetBtn" class="btn btn-small btn-primary" data-i18n="rpcOrchestrator.pinBtn">Fixar</button>
+                    </div>
+                    <div id="rpcPinnedPresetsList" class="rpc-pinned-list">
+                      <!-- Pinned presets rendered dynamically -->
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div> <!-- end rpc-tab -->
@@ -2887,23 +3262,23 @@
               <span class="extension-feature-icon">📺</span>
               <div>
                 <h4 data-i18n="wizard.extFeatureVideoTitle">Media Presence</h4>
-                <p data-i18n="wizard.extFeatureVideoDesc">Show videos you watch on YouTube, Netflix, Twitch, and Crunchyroll with progress bars.</p>
+                <p data-i18n="wizard.extFeatureVideoDesc">Show what you watch on YouTube, YouTube Music, Netflix, Twitch, and Prime Video on your Discord profile in real-time.</p>
               </div>
             </div>
 
             <div class="extension-feature-item">
               <span class="extension-feature-icon">📝</span>
               <div>
-                <h4 data-i18n="wizard.extFeatureWorkTitle">Productivity & Docs</h4>
-                <p data-i18n="wizard.extFeatureWorkDesc">Display active coding workspaces, Google Docs, GitHub repositories, and sheets.</p>
+                <h4 data-i18n="wizard.extFeatureWorkTitle">100% Local Sync</h4>
+                <p data-i18n="wizard.extFeatureWorkDesc">Communicates locally with the Solari App. No external servers and completely private.</p>
               </div>
             </div>
 
             <div class="extension-feature-item">
               <span class="extension-feature-icon">🛡️</span>
               <div>
-                <h4 data-i18n="wizard.extFeaturePrivacyTitle">Privacy First</h4>
-                <p data-i18n="wizard.extFeaturePrivacyDesc">Completely local sync. No data is stored, and you can blacklist any domains you want.</p>
+                <h4 data-i18n="wizard.extFeaturePrivacyTitle">Full Control</h4>
+                <p data-i18n="wizard.extFeaturePrivacyDesc">Enable or disable tracking on any platform individually at any time via the extension menu.</p>
               </div>
             </div>
           </div>
@@ -2914,7 +3289,7 @@
               <span class="badge-icon">🧩</span>
               <h3 data-i18n="wizard.extDownloadHeader">Get the Extension</h3>
             </div>
-            <p data-i18n="wizard.extDownloadDesc">Compatible with Google Chrome, Microsoft Edge, Opera, Brave, and Firefox.</p>
+            <p data-i18n="wizard.extDownloadDesc">Compatible with Google Chrome, Microsoft Edge, Brave, and Opera.</p>
             <button id="wizardExtensionDownloadBtn" class="wizard-extension-btn-primary">
               <span data-i18n="wizard.extDownloadBtn">Download Extension</span>
             </button>

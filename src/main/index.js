@@ -18,11 +18,13 @@
 
 const _startupBegin = Date.now();
 const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, powerMonitor, globalShortcut, dialog, net, session } = require('electron');
-app.setName('Solari');
-app.setPath('userData', require('path').join(require('os').homedir(), 'AppData', 'Roaming', 'Solari'));
+if (!app.isReady()) {
+    app.setName('Solari');
+    app.setPath('userData', require('path').join(require('os').homedir(), 'AppData', 'Roaming', 'Solari'));
+}
 
 // Single Instance Lock - Prevent multiple Solari processes
-const gotTheLock = app.requestSingleInstanceLock();
+const gotTheLock = Boolean(global.__SOLARI_HAS_SINGLE_INSTANCE_LOCK__) || app.requestSingleInstanceLock();
 if (!gotTheLock) {
     console.log('[Solari] Another instance is already running. Quitting this one.');
     app.quit();
@@ -42,7 +44,8 @@ const path = require('path');
 let DiscordRPC = null;
 let WebSocket = { OPEN: 1 };
 const fs = require('fs');
-const { exec, spawn } = require('child_process');
+const http = require('http');
+const { exec, execFile, spawn } = require('child_process');
 const UpdateManager = require('./updater_manager');
 const TelemetryManager = require('./telemetryManager'); // v1.11.1
 const CONSTANTS = require('./constants');
@@ -60,6 +63,7 @@ const WindowManager = require('./managers/windowManager');
 const DataManager = require('./managers/dataManager');
 const HWMonitor = require('./managers/hwMonitor');
 const ProfileCardManager = require('./managers/profileCardManager');
+const MultiRpcManager = require('./managers/multiRpcManager');
 
 // v1.10: --debug CLI flag support
 if (process.argv.includes('--debug')) {
@@ -314,12 +318,34 @@ let solariNotesSettings = {
 };
 
 // Rich Presence Priority System
-// Lower number = higher priority
+// Lower number = higher priority (legacy fields preserved for backward compatibility)
 let prioritySettings = {
     autoDetect: 1,      // Auto-detected game/app (highest priority)
     manualPreset: 2,    // Manually selected preset
-    defaultFallback: 3  // Default/fallback (lowest priority)
+    defaultFallback: 3, // Default/fallback (lowest priority)
+    order: [...MultiRpcManager.DEFAULT_PRIORITY_ORDER]
 };
+
+// Multi-RPC (simultaneous Rich Presences across distinct Discord Client IDs)
+let multiRpcSettings = {
+    enabled: false,
+    pinnedPresets: []
+};
+let lastOrchestratorState = null;
+
+const multiRpcPool = new MultiRpcManager.MultiRpcPool({
+    getRPC: () => {
+        if (!DiscordRPC) DiscordRPC = require('discord-rpc');
+        return DiscordRPC;
+    },
+    translateLabel: (k, d) => t_main(k, d),
+    onStatusChange: () => {
+        if (typeof broadcastOrchestratorState === 'function') {
+            broadcastOrchestratorState();
+        }
+    },
+    debugMode: CONSTANTS.DEBUG_MODE
+});
 
 let pluginWatcher = null; // Watcher for BetterDiscord plugins folder
 
@@ -1160,8 +1186,11 @@ async function checkUpdateViaSplash() {
     const willRestart = await UpdateManager.checkUpdateViaSplash();
 
     if (willRestart) {
-        // Give splash screen a moment to show "Installing..." before restart
-        await new Promise(r => setTimeout(r, 1500));
+        // Give splash screen a brief moment to show "Applying/Installing..." before restart
+        const delayMs = (typeof UpdateManager.isPendingDeltaRestart === 'function' && UpdateManager.isPendingDeltaRestart())
+            ? 600
+            : 1500;
+        await new Promise(r => setTimeout(r, delayMs));
         UpdateManager.installUpdateAndRestart();
     }
 
@@ -1182,10 +1211,12 @@ function extractPluginVersion(content) {
  * Compares @version metadata instead of raw content to avoid
  * false positives from line-ending differences (CRLF vs LF).
  */
-function updatePluginsViaSplash() {
+function updatePluginsViaSplash({ silentSplash = false } = {}) {
     return new Promise((resolve) => {
         const updatedPlugins = [];
-        sendSplashStatus('updating-plugins', 'Checking plugin updates...');
+        if (!silentSplash) {
+            sendSplashStatus('updating-plugins', 'Checking plugin updates...');
+        }
 
         const pluginsPath = getBDPluginsPath();
         if (!pluginsPath || !fs.existsSync(pluginsPath)) {
@@ -1239,7 +1270,7 @@ function updatePluginsViaSplash() {
 
                 remaining--;
                 if (remaining <= 0) {
-                    if (updatedCount > 0) {
+                    if (updatedCount > 0 && !silentSplash) {
                         sendSplashStatus('updating-plugins', `${updatedCount} plugin(s) updated!`);
                     }
                     resolve(updatedPlugins);
@@ -2795,8 +2826,172 @@ const presenceSources = {
 let _updatePresenceThrottleTimer = null;
 let _updatePresencePending = false;
 
+function resolveClientIdString(rawId) {
+    let target = rawId || clientId || '';
+    if (target && String(target).startsWith('identity_')) {
+        const found = identities.find(i => i.id === target);
+        if (found && found.clientId) {
+            return String(found.clientId).trim();
+        }
+        return String(clientId || '').trim();
+    }
+    return String(target || '').trim();
+}
+
+function buildOrchestratorPayload(plan) {
+    const order = MultiRpcManager.normalizePriorityOrder(prioritySettings.order);
+    const mergedSlots = (plan?.slotReport || []).map(slot => {
+        if (!slot.isPrimary && slot.status === 'active' && slot.clientId) {
+            const liveState = multiRpcPool.getConnectionState(slot.clientId);
+            return { ...slot, connectionState: liveState };
+        }
+        return {
+            ...slot,
+            connectionState: slot.isPrimary
+                ? (rpcConnected ? 'active' : 'connecting')
+                : slot.status
+        };
+    });
+
+    const sourceStates = {
+        manualPreset: {
+            active: !!(presenceSources.manualPreset.active && presenceSources.manualPreset.data),
+            label: presenceSources.manualPreset.presetName || '',
+            clientId: resolveClientIdString(presenceSources.manualPreset.clientId)
+        },
+        autoDetectProcess: {
+            active: !!(presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'process' && presenceSources.autoDetect.data),
+            label: presenceSources.autoDetect.presetName || '',
+            clientId: resolveClientIdString(presenceSources.autoDetect.clientId)
+        },
+        browserExtension: {
+            active: !!(presenceSources.browserExtension.active && presenceSources.browserExtension.data),
+            label: presenceSources.browserExtension.presetName || presenceSources.browserExtension.platform || '',
+            clientId: resolveClientIdString(presenceSources.browserExtension.clientId)
+        },
+        autoDetectWebsite: {
+            active: !!(presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'website' && presenceSources.autoDetect.data),
+            label: presenceSources.autoDetect.presetName || '',
+            clientId: resolveClientIdString(presenceSources.autoDetect.clientId)
+        },
+        defaultFallback: {
+            active: !!(presenceSources.defaultFallback.active && ((defaultActivity.details && defaultActivity.details !== '') || (defaultActivity.state && defaultActivity.state !== ''))),
+            label: defaultActivity.details || defaultActivity.state || '',
+            clientId: resolveClientIdString(clientId)
+        }
+    };
+
+    return {
+        priorityOrder: order,
+        multiRpcEnabled: !!multiRpcSettings.enabled,
+        pinnedPresets: Array.isArray(multiRpcSettings.pinnedPresets) ? [...multiRpcSettings.pinnedPresets] : [],
+        maxSlots: MultiRpcManager.MAX_MULTI_RPC_SLOTS,
+        maxPinnedPresets: MultiRpcManager.MAX_PINNED_PRESETS,
+        isEnabled: !!isEnabled,
+        slots: mergedSlots,
+        sourceStates
+    };
+}
+
+function broadcastOrchestratorState(planOverride = null) {
+    if (planOverride) {
+        lastOrchestratorState = planOverride;
+    }
+    const payload = buildOrchestratorPayload(lastOrchestratorState);
+    sendToMainWindow('rpc-orchestrator-state', payload);
+}
+
+function buildPresenceCandidates() {
+    const order = MultiRpcManager.normalizePriorityOrder(prioritySettings.order);
+    const candidates = [];
+
+    for (const sourceKey of order) {
+        if (sourceKey === 'manualPreset' && presenceSources.manualPreset.active && presenceSources.manualPreset.data) {
+            candidates.push({
+                sourceKey,
+                sourceType: 'manualPreset',
+                label: presenceSources.manualPreset.presetName || 'Manual',
+                presetName: presenceSources.manualPreset.presetName || 'Manual',
+                clientId: resolveClientIdString(presenceSources.manualPreset.clientId),
+                activity: presenceSources.manualPreset.data,
+                isExtraPreset: false
+            });
+        } else if (sourceKey === 'autoDetectProcess' && presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'process' && presenceSources.autoDetect.data) {
+            candidates.push({
+                sourceKey,
+                sourceType: 'autoDetect',
+                label: presenceSources.autoDetect.presetName || 'Auto-Detect',
+                presetName: presenceSources.autoDetect.presetName || 'Auto-Detect',
+                clientId: resolveClientIdString(presenceSources.autoDetect.clientId),
+                activity: presenceSources.autoDetect.data,
+                isExtraPreset: false
+            });
+        } else if (sourceKey === 'browserExtension' && presenceSources.browserExtension.active && presenceSources.browserExtension.data) {
+            candidates.push({
+                sourceKey,
+                sourceType: 'browserExtension',
+                label: presenceSources.browserExtension.presetName || presenceSources.browserExtension.platform || 'Extension',
+                presetName: presenceSources.browserExtension.presetName || presenceSources.browserExtension.platform || 'Extension',
+                clientId: resolveClientIdString(presenceSources.browserExtension.clientId),
+                activity: presenceSources.browserExtension.data,
+                isExtraPreset: false
+            });
+        } else if (sourceKey === 'autoDetectWebsite' && presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'website' && presenceSources.autoDetect.data) {
+            candidates.push({
+                sourceKey,
+                sourceType: 'autoDetect',
+                label: presenceSources.autoDetect.presetName || 'Website',
+                presetName: presenceSources.autoDetect.presetName || 'Website',
+                clientId: resolveClientIdString(presenceSources.autoDetect.clientId),
+                activity: presenceSources.autoDetect.data,
+                isExtraPreset: false
+            });
+        } else if (sourceKey === 'defaultFallback' && presenceSources.defaultFallback.active &&
+            ((defaultActivity.details && defaultActivity.details !== '') ||
+                (defaultActivity.state && defaultActivity.state !== ''))) {
+            presenceSources.defaultFallback.data = defaultActivity;
+            candidates.push({
+                sourceKey,
+                sourceType: 'defaultFallback',
+                label: 'Default Status',
+                presetName: 'Default Status',
+                clientId: resolveClientIdString(clientId),
+                activity: defaultActivity,
+                isExtraPreset: false
+            });
+        }
+    }
+
+    if (multiRpcSettings.enabled && Array.isArray(multiRpcSettings.pinnedPresets)) {
+        const activeManualName = (presenceSources.manualPreset.active && presenceSources.manualPreset.presetName)
+            ? presenceSources.manualPreset.presetName
+            : null;
+        for (const presetName of multiRpcSettings.pinnedPresets) {
+            if (!presetName || presetName === activeManualName) continue;
+            const preset = presets.find(p => p.name === presetName);
+            if (!preset) continue;
+            const built = buildActivityFromPreset(preset);
+            candidates.push({
+                sourceKey: `pinnedPreset:${preset.name}`,
+                sourceType: 'pinnedPreset',
+                label: preset.name,
+                presetName: preset.name,
+                clientId: resolveClientIdString(built.clientId),
+                activity: built,
+                isExtraPreset: true
+            });
+        }
+    }
+
+    return candidates;
+}
+
 async function updatePresence() {
-    if (!isEnabled) return;
+    if (!isEnabled) {
+        multiRpcPool.clearAll();
+        broadcastOrchestratorState({ primarySlot: null, secondarySlots: [], slotReport: [] });
+        return;
+    }
 
     // If a throttle window is active, defer to the end of it
     if (_updatePresenceThrottleTimer) {
@@ -2813,58 +3008,36 @@ async function updatePresence() {
     }, CONSTANTS.PRESENCE_UPDATE_THROTTLE_MS);
 
     if (CONSTANTS.DEBUG_MODE) {
-        console.log('[Solari-Core] updatePresence called. Source states:');
-        console.log('  - manualPreset.active:', presenceSources.manualPreset.active, '| data:', !!presenceSources.manualPreset.data);
-        console.log('  - autoDetect.active:', presenceSources.autoDetect.active, '| source:', presenceSources.autoDetect.source);
-        console.log('  - browserExtension.active:', presenceSources.browserExtension.active, '| data:', !!presenceSources.browserExtension.data, '| platform:', presenceSources.browserExtension.platform);
-        console.log('  - defaultFallback.active:', presenceSources.defaultFallback.active);
+        console.log('[Solari-Core] updatePresence called. Order:', prioritySettings.order, '| MultiRPC:', multiRpcSettings.enabled);
     }
 
-    // 1. EVALUATE SOURCES (in order of priority)
-    // Priority: Manual > Auto-Process (games) > Extension > Auto-Website > Fallback
-    let activeSource = null;
-    let sourceType = null;
+    // 1. EVALUATE SOURCES USING USER PRIORITY ORDER & MULTI-RPC PLANNER
+    const candidates = buildPresenceCandidates();
+    const plan = MultiRpcManager.resolveMultiRpcPlan({
+        candidates,
+        multiRpcEnabled: !!multiRpcSettings.enabled,
+        maxSlots: MultiRpcManager.MAX_MULTI_RPC_SLOTS
+    });
 
-    // 1st Priority: Manual Override (user clicked a preset button)
-    if (presenceSources.manualPreset.active && presenceSources.manualPreset.data) {
-        activeSource = presenceSources.manualPreset;
-        sourceType = 'manualPreset';
-    }
-    // 2nd Priority: Auto-Detect PROCESS (games override extension)
-    else if (presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'process') {
-        activeSource = presenceSources.autoDetect;
-        sourceType = 'autoDetect';
-    }
-    // 3rd Priority: Browser Extension (YouTube, Netflix, Twitch)
-    else if (presenceSources.browserExtension.active && presenceSources.browserExtension.data) {
-        activeSource = presenceSources.browserExtension;
-        sourceType = 'browserExtension';
-    }
-    // 4th Priority: Auto-Detect WEBSITE (lower than extension)
-    else if (presenceSources.autoDetect.active && presenceSources.autoDetect.source === 'website') {
-        activeSource = presenceSources.autoDetect;
-        sourceType = 'autoDetect';
-    }
-    // 5th Priority: Default Fallback
-    else if (presenceSources.defaultFallback.active &&
-        ((defaultActivity.details && defaultActivity.details !== '') ||
-            (defaultActivity.state && defaultActivity.state !== ''))) {
-        activeSource = presenceSources.defaultFallback;
-        activeSource.data = defaultActivity; // Ensure data is fresh
-        sourceType = 'defaultFallback';
+    // Sync secondary parallel RPC clients
+    if (multiRpcSettings.enabled) {
+        multiRpcPool.syncSlots(plan.secondarySlots);
+    } else {
+        multiRpcPool.clearAll();
     }
 
-    if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Selected source:', sourceType || 'NONE');
+    broadcastOrchestratorState(plan);
+
+    const activeSource = plan.primarySlot;
+    const sourceType = activeSource ? activeSource.sourceType : null;
+
+    if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Selected primary source:', sourceType || 'NONE', '| Secondary count:', plan.secondarySlots.length);
 
     if (!activeSource) {
         // ALWAYS try to clear if we have no active source
-        // This prevents zombie presence if a previous clear failed or state got desynced
         if (currentPrioritySource !== 'none' || (rpcClient && rpcConnected)) {
             console.log('[Solari-Core] No active source, clearing activity');
             currentPrioritySource = 'none';
-            // CRITICAL FIX: Reset currentActivity BEFORE clearing
-            // This ensures the deduplication check in setActivity won't skip the next update
-            // when the same platform is reopened (e.g., close Twitch, reopen Twitch)
             currentActivity = {};
             if (rpcClient && rpcConnected) {
                 rpcClient.clearActivity().catch(err => logError('clearActivity', err));
@@ -2874,72 +3047,44 @@ async function updatePresence() {
     }
 
     // 2. DETERMINE TARGET CLIENT ID
-    let targetClientId = activeSource.clientId || clientId; // Use source ID or Global default
+    const targetClientId = resolveClientIdString(activeSource.clientId);
 
-    // RESOLVE IDENTITY ID TO REAL CLIENT ID
-    // If the targetClientId looks like an internal identity ID (identity_...), resolve it!
-    if (targetClientId && String(targetClientId).startsWith('identity_')) {
-        const foundId = identities.find(i => i.id === targetClientId);
-        if (foundId && foundId.clientId) {
-            targetClientId = foundId.clientId;
-        }
-    }
-
-    if (CONSTANTS.DEBUG_MODE) console.log(`[Solari-Core] TargetClientID: ${targetClientId}, CurrentClientID: ${currentClientId}, Source.clientId: ${activeSource.clientId || 'null'}, Global: ${clientId}`);
+    if (CONSTANTS.DEBUG_MODE) console.log(`[Solari-Core] TargetClientID: ${targetClientId}, CurrentClientID: ${currentClientId}`);
 
     // 3. HANDLE CLIENT ID SWITCHING
     if (targetClientId !== currentClientId) {
         if (!isSwitching || targetClientId !== switchingTargetClientId) {
             console.log(`[Solari-Core] Switching Client ID from ${currentClientId} to ${targetClientId}`);
 
-            // Store this update as pending so it applies immediately after connect
-            pendingActivity = activeSource.data;
+            pendingActivity = activeSource.activity;
 
-            // IMPORTANT: Update lastNotifiedPresetName NOW to prevent duplicate notification
-            // after reconnection. The toast "Switching RPC..." already notifies the user.
-            // Without this, updatePresence would trigger another toast after reconnect.
             if (activeSource.presetName) {
                 lastNotifiedPresetName = activeSource.presetName;
-                console.log(`[Solari-Core] Pre-updating lastNotifiedPresetName to: ${activeSource.presetName}`);
             }
 
-            // Also update current priority source to prevent source-change notification
             currentPrioritySource = sourceType;
 
-            // Start the switch
-            isSwitching = false; // Force allow new switch
+            isSwitching = false;
             switchRpcClient(targetClientId);
         } else {
-            // Already switching to the SAME target client ID, just update the pending buffer
             console.log('[Solari-Core] Switch in progress to same target, updating pending buffer');
-            pendingActivity = activeSource.data;
+            pendingActivity = activeSource.activity;
         }
         return;
     }
 
-    // 4. APPLY PRESENCE
-    // Only update if source changed or data changed significantly
-    // (Implementation detail: setActivity handles the actual RPC call)
-
+    // 4. APPLY PRIMARY PRESENCE
     const previousPrioritySource = currentPrioritySource;
     currentPrioritySource = sourceType;
 
-    // Prepare activity object
-    const finalActivity = activeSource.data;
-
-    // Ensure Client ID is attached (for setActivity internal checks)
+    const finalActivity = activeSource.activity;
     finalActivity.clientId = targetClientId;
 
-    // Apply
-    if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Ready to apply activity. isSwitching:', isSwitching, 'rpcConnected:', rpcConnected);
     if (isSwitching) {
-        if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Switch in progress, buffering activity instead of applying');
         pendingActivity = finalActivity;
     } else {
-        if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Calling setActivity now...');
         setActivity(finalActivity, targetClientId);
 
-        // UI Notifications - ONLY if source OR preset actually changed
         let notificationText = '';
         let currentPresetName = '';
         switch (sourceType) {
@@ -2955,22 +3100,22 @@ async function updatePresence() {
                 currentPresetName = presenceSources.manualPreset.presetName || 'Manual';
                 notificationText = currentPresetName;
                 break;
+            case 'pinnedPreset':
+                currentPresetName = activeSource.presetName || 'Pinned Preset';
+                notificationText = `📌 ${currentPresetName}`;
+                break;
             case 'defaultFallback':
                 currentPresetName = 'Default Status';
                 notificationText = currentPresetName;
                 break;
         }
 
-        // Only notify if the preset ACTUALLY changed (both source and name)
         const sourceChanged = currentPrioritySource !== previousPrioritySource;
         const presetChanged = currentPresetName !== lastNotifiedPresetName;
 
         if (notificationText && (sourceChanged || presetChanged)) {
-            if (CONSTANTS.DEBUG_MODE) console.log(`[Solari-Core] Showing notification - Source changed: ${sourceChanged}, Preset changed: ${presetChanged} (${lastNotifiedPresetName} -> ${currentPresetName})`);
             sendToMainWindow('preset-auto-loaded', notificationText);
             lastNotifiedPresetName = currentPresetName;
-        } else if (!sourceChanged && !presetChanged) {
-            if (CONSTANTS.DEBUG_MODE) console.log('[Solari-Core] Source and preset unchanged, skipping toast notification.');
         }
     }
 }
@@ -3206,6 +3351,17 @@ function handleBrowserMediaUpdate(message, ws) {
     let stateUrl = undefined;
     let streamUrl = undefined;
 
+    const isValidExternalUrl = (u, maxLen = 256) =>
+        typeof u === 'string' && /^https:\/\//i.test(u) && u.length <= maxLen;
+
+    const PRETTY_PLATFORM_NAMES = {
+        youtube: 'YouTube',
+        youtubemusic: 'YouTube Music',
+        netflix: 'Netflix',
+        twitch: 'Twitch',
+        primevideo: 'Prime Video'
+    };
+
     // Special handling for Twitch streams to make the streamer name natively clickable
     if (platform.toLowerCase() === 'twitch' && data.activity === 'live') {
         const rawChannelName = data.extra?.channel || data.title;
@@ -3225,14 +3381,45 @@ function handleBrowserMediaUpdate(message, ws) {
         }
     }
 
+    const safeContentUrl = isValidExternalUrl(data.url, 512) ? data.url : undefined;
+    if (!detailsUrl && safeContentUrl) {
+        detailsUrl = safeContentUrl;
+    }
+
+    // Add dynamic action button from extension (respecting Discord RPC 2-button / 32-char limits)
+    if (safeContentUrl && typeof data.buttonLabel === 'string') {
+        const cleanLabel = data.buttonLabel.trim().slice(0, 32);
+        const alreadyExists = buttons.some(btn => btn.url === safeContentUrl);
+        if (cleanLabel.length > 0 && !alreadyExists && buttons.length < 2) {
+            buttons.push({ label: cleanLabel, url: safeContentUrl });
+        }
+    }
+
+    const hasCustomPresetImage = !!(presetToUse.largeImageKey && presetToUse.largeImageKey !== 'logo');
     let finalLargeImageKey = presetToUse.largeImageKey;
+    let usedDynamicThumbnail = false;
     const isUsingDefaultClientIds = appSettings.useDefaultExtensionClientIds !== false;
-    if (isUsingDefaultClientIds && DEFAULT_EXTENSION_IMAGES[normPlatform]) {
-        if (!finalLargeImageKey || finalLargeImageKey === 'logo') {
+
+    if (!hasCustomPresetImage && isValidExternalUrl(data.thumbnail, 256)) {
+        finalLargeImageKey = data.thumbnail;
+        usedDynamicThumbnail = true;
+    } else if (isUsingDefaultClientIds && DEFAULT_EXTENSION_IMAGES[normPlatform]) {
+        if (!hasCustomPresetImage) {
             finalLargeImageKey = DEFAULT_EXTENSION_IMAGES[normPlatform];
         }
     } else if (!finalLargeImageKey) {
         finalLargeImageKey = 'logo';
+    }
+
+    const finalLargeImageLink = safeContentUrl || undefined;
+    let finalSmallImageKey = presetToUse.smallImageKey || 'play';
+    let finalSmallImageText = undefined;
+    if (data.state === 'paused') {
+        finalSmallImageKey = 'pause';
+        finalSmallImageText = 'Paused';
+    } else if (usedDynamicThumbnail && DEFAULT_EXTENSION_IMAGES[normPlatform]) {
+        finalSmallImageKey = DEFAULT_EXTENSION_IMAGES[normPlatform];
+        finalSmallImageText = PRETTY_PLATFORM_NAMES[normPlatform] || platform;
     }
 
     const lowerPlatform = platform.toLowerCase();
@@ -3253,8 +3440,9 @@ function handleBrowserMediaUpdate(message, ws) {
             startTimestamp = Math.round(Date.now() - (currentTime * 1000));
             endTimestamp = Math.round(startTimestamp + (duration * 1000));
         } else {
-            // Paused: show static elapsed time since it was paused (doesn't tick in Discord)
-            startTimestamp = Math.round(Date.now() - (currentTime * 1000));
+            // Paused: keep progress timestamps undefined so setActivity deduplication stays stable
+            startTimestamp = undefined;
+            endTimestamp = undefined;
             useProgress = false;
         }
     }
@@ -3266,9 +3454,10 @@ function handleBrowserMediaUpdate(message, ws) {
         state: activityState,
         stateUrl: stateUrl,
         largeImageKey: finalLargeImageKey,
+        largeImageLink: finalLargeImageLink,
         // largeImageText intentionally omitted for extension (causes duplicate text in Discord)
-        smallImageKey: data.state === 'paused' ? 'pause' : (presetToUse.smallImageKey || 'play'),
-        smallImageText: data.state === 'paused' ? 'Paused' : undefined,
+        smallImageKey: finalSmallImageKey,
+        smallImageText: finalSmallImageText,
         buttons: buttons.length > 0 ? buttons : undefined,
         useProgressBar: useProgress,
         startTimestamp: startTimestamp,
@@ -3383,8 +3572,10 @@ ipcMain.on('toggle-activity', (event, enabled) => {
         // Re-apply current state
         updatePresence();
     } else {
-        // Clear RPC
+        // Clear primary and secondary RPC clients
         if (rpcClient) rpcClient.clearActivity().catch(() => { });
+        multiRpcPool.clearAll();
+        broadcastOrchestratorState({ primarySlot: null, secondarySlots: [], slotReport: [] });
     }
 });
 
@@ -3406,12 +3597,63 @@ ipcMain.on('get-theme', (event) => {
 
 ipcMain.on('update-priority-settings', (event, priorities) => {
     prioritySettings = { ...prioritySettings, ...priorities };
+    if (Array.isArray(priorities?.order)) {
+        prioritySettings.order = MultiRpcManager.normalizePriorityOrder(priorities.order);
+    }
     saveData();
     console.log('[Solari] Priority settings updated:', prioritySettings);
 
-    // Re-evaluate priority (force update since priorities changed)
-    currentPrioritySource = null; // Reset to force re-evaluation
+    currentPrioritySource = null;
     updatePresence();
+});
+
+ipcMain.on('update-priority-order', (event, order) => {
+    prioritySettings.order = MultiRpcManager.normalizePriorityOrder(order);
+    saveData();
+    console.log('[Solari] Priority order updated:', prioritySettings.order);
+    currentPrioritySource = null;
+    updatePresence();
+});
+
+ipcMain.on('reset-priority-order', () => {
+    prioritySettings.order = [...MultiRpcManager.DEFAULT_PRIORITY_ORDER];
+    saveData();
+    currentPrioritySource = null;
+    updatePresence();
+});
+
+ipcMain.on('update-multi-rpc-settings', (event, payload = {}) => {
+    if (typeof payload.enabled === 'boolean') {
+        multiRpcSettings.enabled = payload.enabled;
+    }
+    if (Array.isArray(payload.pinnedPresets)) {
+        multiRpcSettings.pinnedPresets = [...new Set(
+            payload.pinnedPresets.filter(n => typeof n === 'string' && n.trim().length > 0)
+        )].slice(0, MultiRpcManager.MAX_PINNED_PRESETS);
+    }
+    if (!multiRpcSettings.enabled) {
+        multiRpcPool.clearAll();
+    }
+    saveData();
+    updatePresence();
+});
+
+ipcMain.on('toggle-pinned-preset', (event, presetName) => {
+    if (typeof presetName !== 'string' || !presetName.trim()) return;
+    const list = Array.isArray(multiRpcSettings.pinnedPresets) ? [...multiRpcSettings.pinnedPresets] : [];
+    const idx = list.indexOf(presetName);
+    if (idx >= 0) {
+        list.splice(idx, 1);
+    } else if (list.length < MultiRpcManager.MAX_PINNED_PRESETS) {
+        list.push(presetName);
+    }
+    multiRpcSettings.pinnedPresets = list;
+    saveData();
+    updatePresence();
+});
+
+ipcMain.on('get-rpc-orchestrator-state', () => {
+    broadcastOrchestratorState();
 });
 
 ipcMain.on('spotify-control', (event, action) => {
@@ -3436,6 +3678,24 @@ ipcMain.on('control-extension', (event, cmdData) => {
                 type: 'control_extension',
                 ...cmdData
             }));
+        }
+    }
+});
+
+ipcMain.on('reset-extension-stats', () => {
+    extensionStats = {
+        youtube: 0,
+        youtubemusic: 0,
+        netflix: 0,
+        twitch: 0,
+        primevideo: 0
+    };
+    saveData();
+    sendToMainWindow('extension-stats-reset', { ...extensionStats });
+    if (extensionWsId) {
+        const extPlugin = connectedPlugins.get(extensionWsId);
+        if (extPlugin && extPlugin.ws && extPlugin.ws.readyState === WebSocket.OPEN) {
+            extPlugin.ws.send(JSON.stringify({ type: 'control_extension', action: 'get_status' }));
         }
     }
 });
@@ -3722,10 +3982,31 @@ ipcMain.on('update-preset', (event, { index, preset }) => {
 
         // Refresh active RPC presence silently if this preset is in use
         refreshActivePresetPresence(oldPresetName, preset);
+
+        // Keep pinned Multi-RPC presets synced on rename or edit
+        if (Array.isArray(multiRpcSettings.pinnedPresets)) {
+            const pIdx = multiRpcSettings.pinnedPresets.indexOf(oldPresetName);
+            if (pIdx >= 0) {
+                multiRpcSettings.pinnedPresets[pIdx] = preset.name;
+                saveData();
+                updatePresence();
+            } else if (multiRpcSettings.pinnedPresets.includes(preset.name)) {
+                updatePresence();
+            }
+        }
     }
 });
 ipcMain.on('delete-preset', (event, index) => {
+    const deletedName = presets[index]?.name;
     presets.splice(index, 1);
+
+    // Remove from pinned Multi-RPC presets if deleted
+    let pinnedChanged = false;
+    if (deletedName && Array.isArray(multiRpcSettings.pinnedPresets)) {
+        const before = multiRpcSettings.pinnedPresets.length;
+        multiRpcSettings.pinnedPresets = multiRpcSettings.pinnedPresets.filter(n => n !== deletedName);
+        pinnedChanged = multiRpcSettings.pinnedPresets.length !== before;
+    }
 
     // Adjust fallbackPresetIndex dynamically (Bug 18)
     if (fallbackPresetIndex === index) {
@@ -3736,6 +4017,9 @@ ipcMain.on('delete-preset', (event, index) => {
 
     saveData();
     event.reply('presets-updated', presets);
+    if (pinnedChanged) {
+        updatePresence();
+    }
 });
 ipcMain.on('get-data', (event) => {
     console.log(`[Solari DEBUG] Sending get-data reply. Presets: ${presets.length}, Mappings: ${autoDetectMappings.length}, Identities: ${identities.length}`);
@@ -3757,9 +4041,12 @@ ipcMain.on('get-data', (event) => {
         appSettings: appSettings, // CRITICAL: Send full settings for Settings Tab
         identities: identities, // FIXED: Added missing identities list
         globalClientId: clientId, // v1.12.0: Used by onboarding banner
+        prioritySettings: prioritySettings,
+        multiRpcSettings: multiRpcSettings,
         autoDetectPreset: presenceSources.autoDetect.presetName, // v1.12.0: Current detected preset
         isProfileCardAllowed: isProfileCardAllowed // Security check for owner
     });
+    broadcastOrchestratorState();
     updateTrayMenu();
     Menu.setApplicationMenu(null); // Ensure top menu bar is disabled!
     broadcastPluginList();
@@ -3893,10 +4180,45 @@ function initializeSoundBoardShortcutsOnStartup() {
     }
 }
 
-// Call init after a delay to ensure soundBoard is loaded
-app.whenReady().then(() => {
-    setTimeout(initializeSoundBoardShortcutsOnStartup, 3000);
-});
+// Lazy idempotent SoundBoard/SoundServer initialization (keeps express off cold-boot critical path)
+let soundSystemInitialized = false;
+function ensureSoundSystemInitialized() {
+    if (soundSystemInitialized) return;
+    soundSystemInitialized = true;
+    try {
+        console.log('[Solari] Initializing SoundSystem...');
+        if (!SoundBoard) SoundBoard = require('./soundboard');
+        if (!SoundServer) SoundServer = require('./soundServer');
+
+        soundBoard = new SoundBoard();
+        soundBoard.loadSounds();
+
+        try {
+            if (global.pendingSoundBoardData !== undefined && global.pendingSoundBoardData !== null) {
+                soundBoard.fromJSON(global.pendingSoundBoardData);
+                console.log('[Solari] Applied saved soundboard metadata from pending.');
+            } else if (fs.existsSync(DATA_PATH)) {
+                const savedData = JSON.parse(fs.readFileSync(DATA_PATH));
+                if (savedData.soundBoardData) {
+                    soundBoard.fromJSON(savedData.soundBoardData);
+                    console.log('[Solari] Applied saved soundboard metadata from file.');
+                }
+            }
+        } catch (e) {
+            console.error('[Solari] Error loading saved soundboard data:', e);
+        }
+
+        soundServer = new SoundServer(soundBoard, null, soundboardToken);
+        soundServer.start().then(port => {
+            console.log(`[Solari] SoundServer started on port ${port}`);
+            soundBoard.initializeShortcuts((soundId) => handleShortcutPlay(soundId));
+        }).catch(err => {
+            console.error('[Solari] Failed to start SoundServer:', err);
+        });
+    } catch (e) {
+        console.error('[Solari] CRITICAL: Failed to initialize SoundBoard:', e);
+    }
+}
 
 // ===== PLUGIN MANAGER HANDLERS =====
 
@@ -4003,10 +4325,16 @@ ipcMain.handle('plugin:check-bd', async () => {
 
 // Uninstall BetterDiscord (remove hook + asar, keep plugins/themes)
 ipcMain.handle('plugin:uninstall-bd', async () => {
+    if (isPhoenixPreviewEnabled()) {
+        const env = await detectLoaderEnvironment(true);
+        if (env.activeType === 'phoenix') {
+            return { success: false, error: 'BetterDiscord is not available while Discord Phoenix is active.' };
+        }
+    }
     console.log('[BD UNINSTALLER] Starting uninstall...');
     isUninstalling = true;
     try {
-        const { exec, spawn } = require('child_process');
+        const { exec, execFile, spawn } = require('child_process');
 
         // 1. Find Discord's index.js
         const localAppData = process.env.LOCALAPPDATA;
@@ -4325,43 +4653,2049 @@ function isSolariManagerEnabledInBD() {
 // Detect whether Discord is running on Phoenix (Rust client) instead of Electron
 function detectDiscordDistribution() {
     if (process.platform !== 'win32') {
-        return { isPhoenix: false, flavor: null, reason: null };
+        return { isPhoenix: false, flavor: null, reason: null, hasLegacyInstalled: false, hasPhoenixInstalled: false, distributionConfig: null };
     }
     const localAppData = process.env.LOCALAPPDATA;
     if (!localAppData) {
-        return { isPhoenix: false, flavor: null, reason: null };
+        return { isPhoenix: false, flavor: null, reason: null, hasLegacyInstalled: false, hasPhoenixInstalled: false, distributionConfig: null };
     }
 
-    const flavors = ['Discord', 'DiscordCanary', 'DiscordPTB'];
+    const flavors = ['Discord', 'DiscordCanary', 'DiscordPTB', 'DiscordPhoenix'];
+    let hasLegacyInstalled = false;
+    let hasPhoenixInstalled = false;
+    let firstLegacyFlavor = null;
+    let firstPhoenixFlavor = null;
+    let distributionConfig = null;
+    let configuredPhoenixFlavor = null;
+    let configuredLegacyFlavor = null;
+
     for (const flavor of flavors) {
         const discordBase = path.join(localAppData, flavor);
         if (!fs.existsSync(discordBase)) continue;
 
         try {
+            const entries = fs.readdirSync(discordBase);
+            const isStandalonePhoenix = flavor === 'DiscordPhoenix';
+            const hasPhoenixDir = isStandalonePhoenix || entries.some(d => d === 'phoenix' || d.startsWith('phoenix-'));
+            const hasAppDir = !isStandalonePhoenix && entries.some(d => d.startsWith('app-'));
+            if (hasPhoenixDir) {
+                hasPhoenixInstalled = true;
+                if (!firstPhoenixFlavor) firstPhoenixFlavor = flavor;
+            }
+            if (hasAppDir) {
+                hasLegacyInstalled = true;
+                if (!firstLegacyFlavor) firstLegacyFlavor = flavor;
+            }
+
             const launcherSettingsPath = path.join(discordBase, 'launcher_settings.toml');
             if (fs.existsSync(launcherSettingsPath)) {
                 const toml = fs.readFileSync(launcherSettingsPath, 'utf8');
                 if (/distribution\s*=\s*["']phoenix["']/i.test(toml)) {
-                    return { isPhoenix: true, flavor, reason: 'launcher_settings.toml' };
+                    distributionConfig = 'phoenix';
+                    if (!configuredPhoenixFlavor) configuredPhoenixFlavor = flavor;
+                } else if (/distribution\s=\s*["'](?:electron|legacy|app)["']/i.test(toml)) {
+                    if (!distributionConfig) distributionConfig = 'legacy';
+                    if (!configuredLegacyFlavor) configuredLegacyFlavor = flavor;
                 }
-                if (/distribution\s*=\s*["'](?:electron|legacy|app)["']/i.test(toml)) {
-                    continue;
-                }
-            }
-
-            const entries = fs.readdirSync(discordBase);
-            const hasPhoenixDir = entries.some(d => d.startsWith('phoenix-'));
-            const hasAppDir = entries.some(d => d.startsWith('app-'));
-            if (hasPhoenixDir && !hasAppDir) {
-                return { isPhoenix: true, flavor, reason: 'phoenix-dir-only' };
             }
         } catch (e) {
             // Ignore filesystem race conditions
         }
     }
 
-    return { isPhoenix: false, flavor: null, reason: null };
+    if (configuredPhoenixFlavor) {
+        return {
+            isPhoenix: true,
+            flavor: configuredPhoenixFlavor,
+            reason: 'launcher_settings.toml',
+            hasLegacyInstalled,
+            hasPhoenixInstalled,
+            distributionConfig: 'phoenix'
+        };
+    }
+
+    if (configuredLegacyFlavor) {
+        return {
+            isPhoenix: false,
+            flavor: configuredLegacyFlavor,
+            reason: 'launcher_settings.toml',
+            hasLegacyInstalled,
+            hasPhoenixInstalled,
+            distributionConfig: 'legacy'
+        };
+    }
+
+    if (hasPhoenixInstalled && !hasLegacyInstalled) {
+        return {
+            isPhoenix: true,
+            flavor: firstPhoenixFlavor,
+            reason: 'phoenix-dir-only',
+            hasLegacyInstalled,
+            hasPhoenixInstalled,
+            distributionConfig: null
+        };
+    }
+
+    return {
+        isPhoenix: false,
+        flavor: firstLegacyFlavor || firstPhoenixFlavor || null,
+        reason: hasLegacyInstalled ? 'app-dir' : null,
+        hasLegacyInstalled,
+        hasPhoenixInstalled,
+        distributionConfig
+    };
 }
+
+let cachedLoaderEnvKey = null;
+let cachedProcessInfo = null;
+let cachedProcessInfoAt = 0;
+const PROCESS_INFO_CACHE_MS = 3000;
+
+function getRunningDiscordProcessInfo(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedProcessInfo && (now - cachedProcessInfoAt) < PROCESS_INFO_CACHE_MS) {
+        return Promise.resolve(cachedProcessInfo);
+    }
+
+    if (process.platform !== 'win32') {
+        const info = { running: false, activeType: null, flavor: null, sunbirdRunning: false, executablePath: null };
+        cachedProcessInfo = info;
+        cachedProcessInfoAt = now;
+        return Promise.resolve(info);
+    }
+
+    return new Promise((resolve) => {
+        const psCmd = `Get-CimInstance Win32_Process -Filter "Name LIKE 'Discord%' OR Name LIKE 'sunbird%'" | Select-Object Name,ExecutablePath | ConvertTo-Json -Compress`;
+        const { execFile } = require('child_process');
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { timeout: 3500, windowsHide: true }, (err, stdout) => {
+            const info = { running: false, activeType: null, flavor: null, sunbirdRunning: false, executablePath: null };
+            if (!err && stdout && stdout.trim()) {
+                try {
+                    const parsed = JSON.parse(stdout.trim());
+                    const list = Array.isArray(parsed) ? parsed : [parsed];
+                    for (const proc of list) {
+                        const procName = String(proc?.Name || '').toLowerCase();
+                        const exePath = String(proc?.ExecutablePath || '');
+                        const exeLower = exePath.toLowerCase();
+
+                        if (procName.includes('sunbird')) {
+                            info.sunbirdRunning = true;
+                            continue;
+                        }
+
+                        if (!procName.startsWith('discord')) continue;
+                        info.running = true;
+
+                        let procFlavor = 'Discord';
+                        if (exeLower.includes('\\discordphoenix\\') || procName.includes('discordphoenix')) procFlavor = 'DiscordPhoenix';
+                        else if (procName.includes('canary')) procFlavor = 'DiscordCanary';
+                        else if (procName.includes('ptb')) procFlavor = 'DiscordPTB';
+
+                        if (
+                            exeLower.includes('\\discordphoenix\\') ||
+                            exeLower.includes('\\phoenix-') ||
+                            exeLower.includes('\\phoenix\\') ||
+                            procName.includes('phoenix')
+                        ) {
+                            info.activeType = 'phoenix';
+                            info.flavor = procFlavor;
+                            info.executablePath = exePath;
+                        } else if (exeLower.includes('\\app-') && info.activeType !== 'phoenix') {
+                            info.activeType = 'legacy';
+                            info.flavor = procFlavor;
+                            info.executablePath = exePath;
+                        } else if (!info.flavor) {
+                            info.flavor = procFlavor;
+                            if (!info.executablePath && exePath) info.executablePath = exePath;
+                        }
+                    }
+                } catch {
+                    // Ignore JSON parse issues from transient process output
+                }
+            }
+            cachedProcessInfo = info;
+            cachedProcessInfoAt = Date.now();
+            resolve(info);
+        });
+    });
+}
+
+function detectSunbirdInstallation() {
+    const empty = { installed: false, path: null, exePath: null, version: null, running: false };
+    if (process.platform !== 'win32') return empty;
+    const localAppData = process.env.LOCALAPPDATA;
+    if (!localAppData) return empty;
+
+    const sunbirdDir = path.join(localAppData, 'Sunbird');
+    if (!fs.existsSync(sunbirdDir)) return empty;
+
+    let exePath = null;
+    const candidateNames = ['sunbird.exe', 'Sunbird.exe', 'sunbird-launcher.exe', 'SunbirdLauncher.exe'];
+    for (const candidate of candidateNames) {
+        const full = path.join(sunbirdDir, candidate);
+        if (fs.existsSync(full)) {
+            exePath = full;
+            break;
+        }
+    }
+
+    if (!exePath) {
+        try {
+            const entries = fs.readdirSync(sunbirdDir);
+            const matchedExe = entries.find(name => name.toLowerCase().endsWith('.exe') && name.toLowerCase().includes('sunbird'));
+            if (matchedExe) exePath = path.join(sunbirdDir, matchedExe);
+        } catch {
+            // Ignore directory read error
+        }
+    }
+
+    let version = null;
+    for (const verFile of ['version.json', 'manifest.json', 'package.json']) {
+        const full = path.join(sunbirdDir, verFile);
+        if (!fs.existsSync(full)) continue;
+        try {
+            const raw = JSON.parse(fs.readFileSync(full, 'utf8'));
+            if (raw && typeof raw.version === 'string' && raw.version.trim()) {
+                version = raw.version.trim();
+                break;
+            }
+        } catch {
+            // Ignore malformed metadata
+        }
+    }
+    if (!version) {
+        const versionTxt = path.join(sunbirdDir, 'version.txt');
+        if (fs.existsSync(versionTxt)) {
+            try {
+                const rawTxt = fs.readFileSync(versionTxt, 'utf8').trim();
+                if (rawTxt) version = rawTxt.split(/[\r\n]+/)[0].trim();
+            } catch {
+                // Ignore read errors
+            }
+        }
+    }
+
+    return {
+        installed: true,
+        path: sunbirdDir,
+        exePath,
+        version,
+        running: false
+    };
+}
+
+function isPhoenixPreviewEnabled() {
+    return !app.isPackaged;
+}
+
+async function detectLoaderEnvironment(forceRefresh = false) {
+    const smConnected = (wss && wss.clients)
+        ? Array.from(wss.clients).some(c => c.isSolariManager && c.readyState === 1)
+        : false;
+    let bdInstalled = false;
+    try {
+        const bdAsar = path.join(app.getPath('appData'), 'BetterDiscord', 'data', 'betterdiscord.asar');
+        bdInstalled = fs.existsSync(bdAsar);
+    } catch {
+        bdInstalled = false;
+    }
+
+    if (!isPhoenixPreviewEnabled()) {
+        return {
+            phoenixPreviewEnabled: false,
+            activeType: 'legacy',
+            supportedLoader: 'betterdiscord',
+            flavor: 'Discord',
+            detectionSource: 'production-legacy-only',
+            hasLegacyInstalled: true,
+            hasPhoenixInstalled: false,
+            runningProcess: false,
+            sunbird: {
+                installed: false,
+                path: null,
+                exePath: null,
+                version: null,
+                running: false,
+                bridgeActive: false,
+                bridgePort: null,
+                bridgeConnected: false,
+                connectedPlugins: [],
+                availablePlugins: [],
+                pluginVersion: null,
+                lastHeartbeat: null,
+                pilotPluginPath: null,
+                pluginsDir: null,
+                installedPlugins: {}
+            },
+            betterdiscord: {
+                installed: bdInstalled,
+                status: lastKnownBDStatus || 'unknown',
+                smConnected
+            },
+            checkedAt: Date.now()
+        };
+    }
+
+    const dist = detectDiscordDistribution();
+    const procInfo = await getRunningDiscordProcessInfo(forceRefresh);
+    const sunbirdInfo = detectSunbirdInstallation();
+    sunbirdInfo.running = !!procInfo.sunbirdRunning;
+
+    let activeType = 'unknown';
+    let detectionSource = 'none';
+    let flavor = procInfo.flavor || dist.flavor || null;
+
+    if (procInfo.activeType === 'phoenix') {
+        activeType = 'phoenix';
+        detectionSource = 'process';
+    } else if (smConnected) {
+        activeType = 'legacy';
+        detectionSource = 'solari-manager';
+    } else if (procInfo.activeType === 'legacy') {
+        activeType = 'legacy';
+        detectionSource = 'process';
+    } else if (dist.isPhoenix) {
+        activeType = 'phoenix';
+        detectionSource = dist.reason || 'launcher_settings.toml';
+    } else if (dist.hasLegacyInstalled) {
+        activeType = 'legacy';
+        detectionSource = dist.reason || 'app-dir';
+    } else if (dist.hasPhoenixInstalled) {
+        activeType = 'phoenix';
+        detectionSource = 'phoenix-dir';
+    }
+
+    const supportedLoader = activeType === 'phoenix'
+        ? 'sunbird'
+        : activeType === 'legacy'
+            ? 'betterdiscord'
+            : null;
+
+    return {
+        phoenixPreviewEnabled: true,
+        activeType,
+        supportedLoader,
+        flavor,
+        detectionSource,
+        hasLegacyInstalled: !!dist.hasLegacyInstalled,
+        hasPhoenixInstalled: !!dist.hasPhoenixInstalled,
+        runningProcess: !!procInfo.running,
+        sunbird: {
+            installed: sunbirdInfo.installed,
+            path: sunbirdInfo.path,
+            exePath: sunbirdInfo.exePath,
+            version: sunbirdInfo.version,
+            running: sunbirdInfo.running,
+            bridgeActive: !!httpBridgeServer && !!activeWsPort,
+            bridgePort: activeWsPort || CONSTANTS.WS_PORT,
+            bridgeConnected: isSunbirdBridgeConnected(),
+            connectedPlugins: getActiveSunbirdPlugins(),
+            availablePlugins: getAvailableSunbirdPluginFiles(),
+            pluginVersion: sunbirdClientInfo?.version || null,
+            lastHeartbeat: lastSunbirdHeartbeat || null,
+            pilotPluginPath: getSunbirdPilotPluginPath(),
+            pluginsDir: getSunbirdPluginsDir(),
+            installedPlugins: getInstalledSunbirdPluginsStatus()
+        },
+        betterdiscord: {
+            installed: bdInstalled,
+            status: lastKnownBDStatus || 'unknown',
+            smConnected
+        },
+        checkedAt: Date.now()
+    };
+}
+
+const SUNBIRD_HEARTBEAT_TTL_MS = 35000;
+const SUNBIRD_MAX_HTTP_BODY_BYTES = 64 * 1024;
+const SUNBIRD_MAX_NOTES_LENGTH = 50000;
+const SUNBIRD_MAX_TRANSLATE_LENGTH = 2000;
+const SUNBIRD_PLUGIN_FILES = Object.freeze([
+    'solari-manager.js',
+    'smart-afk.js',
+    'spotify-sync.js',
+    'solari-message-tools.js',
+    'solari-notes.js'
+]);
+const SUNBIRD_SPOTIFY_ACTIONS = new Set([
+    'play',
+    'pause',
+    'toggle',
+    'next',
+    'previous',
+    'prev',
+    'shuffle',
+    'repeat',
+    'seek',
+    'volume',
+    'like',
+    'unlike',
+    'play_uri',
+    'transfer',
+    'smart_play',
+    'open_app'
+]);
+const SUNBIRD_REPEAT_STATES = new Set(['off', 'context', 'track']);
+const SUNBIRD_SPOTIFY_ID_RE = /^[A-Za-z0-9]{10,40}$/;
+const SUNBIRD_DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SUNBIRD_TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]{10,40}$/;
+const SUNBIRD_CONTEXT_URI_RE = /^spotify:(playlist|album|artist):[A-Za-z0-9]{10,40}$/;
+const sunbirdPluginsMap = new Map();
+let httpBridgeServer = null;
+let lastSunbirdHeartbeat = 0;
+let sunbirdClientInfo = null;
+let sunbirdPendingCommands = [];
+let spotifyRefreshPromise = null;
+
+function normalizeSunbirdPluginId(rawId, fallback = 'unknown') {
+    const cleaned = String(rawId || fallback)
+        .trim()
+        .toLowerCase()
+        .replace(/\.js$/i, '')
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64);
+    return cleaned || 'unknown';
+}
+
+function getActiveSunbirdPlugins() {
+    const now = Date.now();
+    const active = [];
+    for (const [id, entry] of sunbirdPluginsMap.entries()) {
+        if ((now - entry.lastHeartbeat) < SUNBIRD_HEARTBEAT_TTL_MS) {
+            active.push({
+                id: entry.id,
+                plugin: entry.plugin,
+                version: entry.version,
+                platform: entry.platform,
+                lastHeartbeat: entry.lastHeartbeat
+            });
+        } else {
+            sunbirdPluginsMap.delete(id);
+        }
+    }
+    if (active.length > 0) {
+        const manager = active.find(p => p.id === 'solari-manager' || p.id === 'solarimanager');
+        const newest = manager || active.reduce((a, b) => (a.lastHeartbeat >= b.lastHeartbeat ? a : b));
+        lastSunbirdHeartbeat = newest.lastHeartbeat;
+        sunbirdClientInfo = {
+            plugin: newest.plugin,
+            version: newest.version,
+            platform: newest.platform,
+            connectedAt: sunbirdPluginsMap.get(newest.id)?.connectedAt || newest.lastHeartbeat
+        };
+    } else {
+        lastSunbirdHeartbeat = 0;
+        sunbirdClientInfo = null;
+    }
+    return active;
+}
+
+function getSunbirdPluginsKey() {
+    return getActiveSunbirdPlugins()
+        .map(p => `${p.id}:${p.version}`)
+        .sort()
+        .join(',');
+}
+
+function isSunbirdBridgeConnected() {
+    return getActiveSunbirdPlugins().length > 0;
+}
+
+function getSunbirdPluginFilePath(fileName) {
+    if (typeof fileName !== 'string' || !SUNBIRD_PLUGIN_FILES.includes(fileName)) {
+        return null;
+    }
+    const candidates = [
+        path.join(__dirname, '..', '..', 'plugins', 'sunbird', fileName),
+        path.join(process.resourcesPath || '', 'plugins', 'sunbird', fileName)
+    ];
+    for (const candidate of candidates) {
+        if (candidate && fs.existsSync(candidate)) return candidate;
+    }
+    return candidates[0];
+}
+
+function getAvailableSunbirdPluginFiles() {
+    const available = [];
+    for (const fileName of SUNBIRD_PLUGIN_FILES) {
+        const fullPath = getSunbirdPluginFilePath(fileName);
+        if (fullPath && fs.existsSync(fullPath)) available.push(fileName);
+    }
+    return available;
+}
+
+function getSunbirdPilotPluginPath() {
+    return getSunbirdPluginFilePath('solari-manager.js');
+}
+
+function hasSunbirdRuntimeMarker(sunbirdHome) {
+    if (!sunbirdHome || !fs.existsSync(sunbirdHome)) return false;
+    const markers = ['plugins.json', 'locators.json', 'launcher.conf', 'ready-notice.shown'];
+    return markers.some(marker => fs.existsSync(path.join(sunbirdHome, marker)));
+}
+
+function getSunbirdPluginsDir() {
+    if (process.platform !== 'win32') return null;
+    const localAppData = process.env.LOCALAPPDATA;
+    if (!localAppData) return null;
+
+    const candidates = [];
+    const seen = new Set();
+    const pushCandidate = (dir) => {
+        if (!dir) return;
+        const normalized = path.normalize(dir);
+        const key = normalized.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        candidates.push(normalized);
+    };
+
+    // 1. Authoritative target written by sunbird.exe (%LOCALAPPDATA%\Sunbird\discord.txt)
+    //    - Isolated DiscordPhoenix install writes "...\DiscordPhoenix\app" -> home is "...\DiscordPhoenix\sunbird"
+    //    - Standard Discord install writes "...\Discord" -> home is "...\Discord\phoenix\sunbird"
+    const discordTxt = path.join(localAppData, 'Sunbird', 'discord.txt');
+    if (fs.existsSync(discordTxt)) {
+        try {
+            const targetRoot = fs.readFileSync(discordTxt, 'utf8').trim().split(/[\r\n]+/)[0].trim();
+            if (targetRoot && path.isAbsolute(targetRoot) && fs.existsSync(targetRoot)) {
+                const isAppSubdir = path.basename(targetRoot).toLowerCase() === 'app';
+                const parentRoot = isAppSubdir ? path.dirname(targetRoot) : targetRoot;
+                if (isAppSubdir) {
+                    pushCandidate(path.join(parentRoot, 'sunbird'));
+                    pushCandidate(path.join(targetRoot, 'sunbird'));
+                    pushCandidate(path.join(parentRoot, 'phoenix', 'sunbird'));
+                } else {
+                    pushCandidate(path.join(targetRoot, 'sunbird'));
+                    pushCandidate(path.join(targetRoot, 'phoenix', 'sunbird'));
+                }
+            }
+        } catch {
+            // Fall through to standard Phoenix directories
+        }
+    }
+
+    // 2. Fallback to known Phoenix installations on disk
+    const phoenixRoot = path.join(localAppData, 'DiscordPhoenix');
+    const discordRoot = path.join(localAppData, 'Discord');
+    pushCandidate(path.join(phoenixRoot, 'sunbird'));
+    pushCandidate(path.join(discordRoot, 'phoenix', 'sunbird'));
+    pushCandidate(path.join(phoenixRoot, 'phoenix', 'sunbird'));
+    pushCandidate(path.join(discordRoot, 'sunbird'));
+
+    // First pass: prefer the genuine runtime home containing Sunbird marker files
+    for (const sunbirdHome of candidates) {
+        if (hasSunbirdRuntimeMarker(sunbirdHome)) {
+            return path.join(sunbirdHome, 'plugins');
+        }
+    }
+
+    // Second pass: before first run (no markers yet), use an existing Sunbird/Phoenix root
+    if (fs.existsSync(phoenixRoot)) {
+        return path.join(phoenixRoot, 'sunbird', 'plugins');
+    }
+    if (fs.existsSync(path.join(discordRoot, 'phoenix'))) {
+        return path.join(discordRoot, 'phoenix', 'sunbird', 'plugins');
+    }
+    return candidates.length > 0 ? path.join(candidates[0], 'plugins') : null;
+}
+
+function readFileSha256Safe(filePath) {
+    try {
+        if (!filePath || !fs.existsSync(filePath)) return null;
+        const hash = crypto.createHash('sha256');
+        hash.update(fs.readFileSync(filePath));
+        return hash.digest('hex');
+    } catch {
+        return null;
+    }
+}
+
+function extractSunbirdPluginVersion(filePath) {
+    try {
+        if (!filePath || !fs.existsSync(filePath)) return null;
+        const head = fs.readFileSync(filePath, 'utf8').slice(0, 2048);
+        const match = head.match(/^\/\/\s*@version\s+([^\r\n]+)/m);
+        return match ? match[1].trim() : null;
+    } catch {
+        return null;
+    }
+}
+
+function isPluginDisabledInSunbird(pluginsDir, fileName) {
+    if (!pluginsDir || !fileName) return false;
+    try {
+        const stem = path.basename(fileName, '.js');
+        const choicesPath = path.join(path.dirname(pluginsDir), 'plugins.json');
+        if (!fs.existsSync(choicesPath)) return false;
+        const parsed = JSON.parse(fs.readFileSync(choicesPath, 'utf8'));
+        return Array.isArray(parsed?.disabled) && parsed.disabled.includes(stem);
+    } catch {
+        return false;
+    }
+}
+
+function getInstalledSunbirdPluginsStatus() {
+    const pluginsDir = getSunbirdPluginsDir();
+    const status = {};
+    for (const fileName of SUNBIRD_PLUGIN_FILES) {
+        const sourcePath = getSunbirdPluginFilePath(fileName);
+        const sourceExists = !!(sourcePath && fs.existsSync(sourcePath));
+        const targetPath = pluginsDir ? path.join(pluginsDir, fileName) : null;
+        const installed = !!(targetPath && fs.existsSync(targetPath));
+        let upToDate = false;
+        let installedVersion = null;
+        const sourceVersion = sourceExists ? extractSunbirdPluginVersion(sourcePath) : null;
+        let disabledInSunbird = false;
+
+        if (installed) {
+            installedVersion = extractSunbirdPluginVersion(targetPath);
+            disabledInSunbird = isPluginDisabledInSunbird(pluginsDir, fileName);
+            if (sourceExists) {
+                const srcHash = readFileSha256Safe(sourcePath);
+                const dstHash = readFileSha256Safe(targetPath);
+                upToDate = !!(srcHash && dstHash && srcHash === dstHash);
+            }
+        }
+
+        status[fileName] = {
+            installed,
+            upToDate,
+            installedVersion,
+            sourceVersion,
+            disabledInSunbird,
+            targetPath: installed ? targetPath : null
+        };
+    }
+    return status;
+}
+
+function getNotesFilePath() {
+    return path.join(app.getPath('userData'), 'solari_notes.json');
+}
+
+function readNotesFileSafe() {
+    const notesPath = getNotesFilePath();
+    if (!fs.existsSync(notesPath)) {
+        return { content: '', lastUpdated: null };
+    }
+    try {
+        const parsed = JSON.parse(fs.readFileSync(notesPath, 'utf8'));
+        return {
+            content: typeof parsed?.content === 'string' ? parsed.content : '',
+            lastUpdated: typeof parsed?.lastUpdated === 'string' ? parsed.lastUpdated : null
+        };
+    } catch {
+        return { content: '', lastUpdated: null };
+    }
+}
+
+function writeNotesFileSafe(content) {
+    const notesPath = getNotesFilePath();
+    const safeContent = String(content || '').slice(0, SUNBIRD_MAX_NOTES_LENGTH);
+    const lastUpdated = new Date().toISOString();
+    fs.writeFileSync(notesPath, JSON.stringify({ content: safeContent, lastUpdated }), 'utf8');
+    return { content: safeContent, lastUpdated };
+}
+
+function netRequestJson(url, options = {}) {
+    return new Promise((resolve, reject) => {
+        const sanitizedHeaders = {};
+        if (options.headers && typeof options.headers === 'object') {
+            for (const [k, v] of Object.entries(options.headers)) {
+                if (k.toLowerCase() === 'content-length') continue;
+                sanitizedHeaders[k] = v;
+            }
+        }
+        const req = net.request({
+            url,
+            method: options.method || 'GET',
+            redirect: 'follow',
+            headers: sanitizedHeaders
+        });
+        const timeoutMs = Number(options.timeoutMs) || 8000;
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { req.abort(); } catch { /* ignore */ }
+            reject(new Error('Upstream request timeout'));
+        }, timeoutMs);
+
+        const done = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn(val);
+        };
+
+        req.on('response', (res) => {
+            const chunks = [];
+            let total = 0;
+            const maxBytes = Number(options.maxBytes) || (1024 * 1024);
+            res.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > maxBytes) {
+                    try { req.abort(); } catch { /* ignore */ }
+                    done(reject, new Error('Upstream response too large'));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            res.on('end', () => {
+                const rawText = Buffer.concat(chunks).toString('utf8');
+                if (res.statusCode === 204 || !rawText.trim()) {
+                    return done(resolve, { status: res.statusCode, data: null });
+                }
+                try {
+                    done(resolve, { status: res.statusCode, data: JSON.parse(rawText) });
+                } catch {
+                    done(resolve, { status: res.statusCode, data: null, raw: rawText });
+                }
+            });
+        });
+        req.on('error', (err) => done(reject, err));
+        if (options.body) req.write(options.body);
+        req.end();
+    });
+}
+
+async function refreshSpotifyAccessTokenIfNeeded(force = false) {
+    const now = Date.now();
+    if (!force && spotifyTokens.accessToken && (Number(spotifyTokens.tokenExpiry) || 0) > (now + 30000)) {
+        return spotifyTokens.accessToken;
+    }
+    const activeClientId = spotifyClientId || clientId;
+    if (!spotifyTokens.refreshToken || !activeClientId) {
+        return spotifyTokens.accessToken || null;
+    }
+    if (spotifyRefreshPromise) {
+        return spotifyRefreshPromise;
+    }
+    spotifyRefreshPromise = (async () => {
+        try {
+            const form = new URLSearchParams({
+                grant_type: 'refresh_token',
+                refresh_token: spotifyTokens.refreshToken,
+                client_id: activeClientId
+            }).toString();
+            const res = await netRequestJson('https://accounts.spotify.com/api/token', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded'
+                },
+                body: form,
+                timeoutMs: 8000
+            });
+            if (res.status === 200 && res.data && typeof res.data.access_token === 'string') {
+                spotifyTokens.accessToken = res.data.access_token;
+                if (typeof res.data.refresh_token === 'string' && res.data.refresh_token) {
+                    spotifyTokens.refreshToken = res.data.refresh_token;
+                }
+                const expiresIn = Number(res.data.expires_in) || 3600;
+                spotifyTokens.tokenExpiry = Date.now() + expiresIn * 1000;
+                saveData();
+                return spotifyTokens.accessToken;
+            }
+            console.warn(`[Solari HTTP Bridge] Spotify token refresh failed with HTTP ${res.status}`);
+            return null;
+        } catch (err) {
+            console.warn('[Solari HTTP Bridge] Spotify token refresh error:', err?.message || err);
+            return null;
+        } finally {
+            spotifyRefreshPromise = null;
+        }
+    })();
+    return spotifyRefreshPromise;
+}
+
+async function spotifyApiRequest(endpointPath, method = 'GET', body = null) {
+    let token = await refreshSpotifyAccessTokenIfNeeded(false);
+    if (!token) {
+        return { status: 401, data: null, error: 'Spotify not authenticated in Solari App' };
+    }
+    const buildHeaders = (accessToken) => {
+        const headers = { Authorization: `Bearer ${accessToken}` };
+        if (body !== null && body !== undefined) {
+            headers['Content-Type'] = 'application/json';
+        }
+        return headers;
+    };
+    const payload = (body !== null && body !== undefined)
+        ? (typeof body === 'string' ? body : JSON.stringify(body))
+        : undefined;
+
+    let res = await netRequestJson(`https://api.spotify.com/v1${endpointPath}`, {
+        method,
+        headers: buildHeaders(token),
+        body: payload,
+        timeoutMs: 8000
+    });
+    if (res.status === 401 && spotifyTokens.refreshToken) {
+        token = await refreshSpotifyAccessTokenIfNeeded(true);
+        if (token) {
+            res = await netRequestJson(`https://api.spotify.com/v1${endpointPath}`, {
+                method,
+                headers: buildHeaders(token),
+                body: payload,
+                timeoutMs: 8000
+            });
+        }
+    }
+    return res;
+}
+
+function normalizeSpotifyTrack(item) {
+    if (!item || typeof item !== 'object') return null;
+    const artistsArr = Array.isArray(item.artists) ? item.artists : [];
+    const artist = artistsArr.map(a => a && a.name).filter(Boolean).join(', ');
+    const artistIds = artistsArr.map(a => a && a.id).filter(Boolean);
+    const images = Array.isArray(item.album?.images) ? item.album.images : [];
+    const albumArt = images[0]?.url || null;
+    const id = item.id || null;
+    return {
+        id,
+        uri: item.uri || (id ? `spotify:track:${id}` : null),
+        name: item.name || '',
+        artist,
+        artistIds,
+        artistUrl: artistsArr[0]?.external_urls?.spotify || null,
+        album: item.album?.name || '',
+        albumId: item.album?.id || null,
+        albumUrl: item.album?.external_urls?.spotify || null,
+        albumArt,
+        durationMs: Number(item.duration_ms) || 0,
+        url: item.external_urls?.spotify || null
+    };
+}
+
+function resolveSpotifyComputerDevice(devices, preferCurrentComputer = true, preferredDeviceId = null) {
+    if (!Array.isArray(devices) || devices.length === 0) return null;
+    const hostname = require('os').hostname() || '';
+    const clean = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cleanLocal = clean(hostname);
+
+    if (preferCurrentComputer) {
+        if (cleanLocal) {
+            const nameMatch = devices.find(d =>
+                String(d.type || '').toLowerCase() === 'computer' &&
+                (clean(d.name).includes(cleanLocal) || cleanLocal.includes(clean(d.name)))
+            );
+            if (nameMatch) return nameMatch;
+        }
+        const anyComputer = devices.find(d => String(d.type || '').toLowerCase() === 'computer');
+        if (anyComputer) return anyComputer;
+    }
+
+    if (preferredDeviceId) {
+        const pref = devices.find(d => d.id === preferredDeviceId);
+        if (pref) return pref;
+    }
+
+    const active = devices.find(d => d.is_active);
+    if (active) return active;
+
+    return devices[0];
+}
+
+function readHttpJsonBody(req, maxBytes = SUNBIRD_MAX_HTTP_BODY_BYTES) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        req.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+                reject(new Error('Request body too large'));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8').trim();
+            if (!raw) return resolve({});
+            try {
+                resolve(JSON.parse(raw));
+            } catch {
+                reject(new Error('Invalid JSON body'));
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+function sendJson(res, statusCode, payload) {
+    if (res.headersSent) return;
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store'
+    });
+    res.end(body);
+}
+
+function isAllowedLocalOrigin(originHeader) {
+    if (!originHeader) return true; // QuickJS / native fetch sends no browser Origin header
+    const lower = String(originHeader).toLowerCase();
+    return lower === 'null' || lower.startsWith('http://127.0.0.1') || lower.startsWith('http://localhost');
+}
+
+function focusMainWindow() {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    try {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function upsertSunbirdPlugin(body) {
+    const pluginName = typeof body.plugin === 'string' && body.plugin.trim()
+        ? body.plugin.trim().slice(0, 64)
+        : 'SolariManager';
+    const pluginId = normalizeSunbirdPluginId(body.pluginId || pluginName, 'solari-manager');
+    const prev = sunbirdPluginsMap.get(pluginId);
+    const entry = {
+        id: pluginId,
+        plugin: pluginName,
+        version: typeof body.version === 'string' ? body.version.slice(0, 32) : (prev?.version || 'unknown'),
+        platform: typeof body.platform === 'string' ? body.platform.slice(0, 32) : (prev?.platform || 'windows'),
+        userId: typeof body.userId === 'string' ? body.userId.slice(0, 32) : (prev?.userId || null),
+        connectedAt: prev?.connectedAt || Date.now(),
+        lastHeartbeat: Date.now()
+    };
+    sunbirdPluginsMap.set(pluginId, entry);
+    return entry;
+}
+
+async function handleSolariBridgeHttp(req, res) {
+    if (!isPhoenixPreviewEnabled()) {
+        res.writeHead(404);
+        res.end();
+        return;
+    }
+    try {
+        if (!isAllowedLocalOrigin(req.headers.origin)) {
+            return sendJson(res, 403, { ok: false, error: 'Forbidden origin' });
+        }
+
+        const parsedUrl = new URL(req.url || '/', `http://${CONSTANTS.WS_HOST}:${activeWsPort || CONSTANTS.WS_PORT}`);
+        const pathname = parsedUrl.pathname;
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/health') {
+            const connectedPlugins = getActiveSunbirdPlugins();
+            return sendJson(res, 200, {
+                ok: true,
+                app: 'Solari',
+                version: CONSTANTS.APP_VERSION,
+                port: activeWsPort,
+                bridge: 'http',
+                language: appSettings.language || 'en',
+                sunbirdConnected: connectedPlugins.length > 0,
+                sunbirdClient: sunbirdClientInfo,
+                connectedPlugins
+            });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/handshake') {
+            const body = await readHttpJsonBody(req);
+            const prevKey = getSunbirdPluginsKey();
+            const entry = upsertSunbirdPlugin(body);
+            const activePlugins = getActiveSunbirdPlugins();
+            console.log(`[Solari HTTP Bridge] Sunbird handshake: ${entry.plugin} (${entry.id}) v${entry.version} (${entry.platform})`);
+            if (prevKey !== getSunbirdPluginsKey()) {
+                try {
+                    const env = await detectLoaderEnvironment(false);
+                    broadcastLoaderEnvironment(env, true);
+                } catch { /* ignore */ }
+            }
+            return sendJson(res, 200, {
+                ok: true,
+                app: 'Solari',
+                appVersion: CONSTANTS.APP_VERSION,
+                language: appSettings.language || 'en',
+                port: activeWsPort,
+                pollIntervalMs: 10000,
+                connectedPlugins: activePlugins
+            });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/heartbeat') {
+            const body = await readHttpJsonBody(req);
+            const prevKey = getSunbirdPluginsKey();
+            upsertSunbirdPlugin(body);
+            const activePlugins = getActiveSunbirdPlugins();
+            const commands = sunbirdPendingCommands.splice(0, sunbirdPendingCommands.length);
+            if (prevKey !== getSunbirdPluginsKey()) {
+                try {
+                    const env = await detectLoaderEnvironment(false);
+                    broadcastLoaderEnvironment(env, true);
+                } catch { /* ignore */ }
+            }
+            return sendJson(res, 200, {
+                ok: true,
+                appVersion: CONSTANTS.APP_VERSION,
+                language: appSettings.language || 'en',
+                commands,
+                connectedPlugins: activePlugins
+            });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/commands') {
+            const commands = sunbirdPendingCommands.splice(0, sunbirdPendingCommands.length);
+            return sendJson(res, 200, { ok: true, commands });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/disconnect') {
+            const body = await readHttpJsonBody(req);
+            const hasTarget = typeof body.pluginId === 'string' || typeof body.plugin === 'string';
+            if (hasTarget) {
+                const targetId = normalizeSunbirdPluginId(body.pluginId || body.plugin, '');
+                if (targetId && targetId !== 'unknown') {
+                    sunbirdPluginsMap.delete(targetId);
+                    console.log(`[Solari HTTP Bridge] Sunbird plugin disconnected: ${targetId}`);
+                }
+            } else {
+                sunbirdPluginsMap.clear();
+                console.log('[Solari HTTP Bridge] Sunbird disconnected cleanly');
+            }
+            getActiveSunbirdPlugins(); // refreshes lastSunbirdHeartbeat & sunbirdClientInfo
+            try {
+                const env = await detectLoaderEnvironment(false);
+                broadcastLoaderEnvironment(env, true);
+            } catch { /* ignore */ }
+            return sendJson(res, 200, { ok: true, connectedPlugins: getActiveSunbirdPlugins() });
+        }
+
+        // ===== AFK ENDPOINTS =====
+        if (req.method === 'GET' && pathname === '/api/sunbird/afk/state') {
+            const idleSeconds = Number(powerMonitor.getSystemIdleTime()) || 0;
+            const idleMinutes = Number((idleSeconds / 60).toFixed(2));
+            const timeoutMinutes = Number(systemAFKSettings.timeoutMinutes) || 5;
+            const presetBlocked = !!(
+                currentDetectedPresetName &&
+                Array.isArray(systemAFKSettings.afkDisabledPresets) &&
+                systemAFKSettings.afkDisabledPresets.includes(currentDetectedPresetName)
+            );
+            const enabled = !!systemAFKSettings.enabled;
+            const isIdle = !presetBlocked && enabled && idleMinutes >= timeoutMinutes;
+            return sendJson(res, 200, {
+                ok: true,
+                enabled,
+                timeoutMinutes,
+                idleSeconds,
+                idleMinutes,
+                isIdle,
+                presetBlocked,
+                activePreset: currentDetectedPresetName || null,
+                tiers: Array.isArray(systemAFKSettings.afkTiers) ? systemAFKSettings.afkTiers : []
+            });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/afk/event') {
+            const body = await readHttpJsonBody(req);
+            const evt = typeof body.event === 'string' ? body.event.slice(0, 64) : 'update';
+            const status = typeof body.status === 'string' ? body.status.slice(0, 32) : null;
+            const message = typeof body.message === 'string' ? body.message.slice(0, 240) : '';
+            console.log(`[Solari HTTP Bridge] AFK event: ${evt}${status ? ` (${status})` : ''}${message ? ` - ${message}` : ''}`);
+            if (mainWindow && !mainWindow.isDestroyed() && (evt === 'afk_on' || evt === 'afk_off' || evt === 'rate_limit')) {
+                try {
+                    mainWindow.webContents.send('system-afk-update', {
+                        isIdle: evt === 'afk_on',
+                        idleSeconds: Number.isFinite(body.idleSeconds) ? body.idleSeconds : 0,
+                        idleMinutes: Number.isFinite(body.idleMinutes) ? body.idleMinutes : 0,
+                        source: 'sunbird'
+                    });
+                } catch { /* ignore */ }
+            }
+            return sendJson(res, 200, { ok: true });
+        }
+
+        // ===== SPOTIFY ENDPOINTS (token-free proxy) =====
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/state') {
+            const hasCreds = !!(spotifyTokens.accessToken || spotifyTokens.refreshToken);
+            if (!hasCreds) {
+                return sendJson(res, 200, { ok: true, connected: false, playing: false, isPlaying: false, track: null });
+            }
+            const hostname = require('os').hostname() || '';
+            const apiRes = await spotifyApiRequest('/me/player', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 200, { ok: true, connected: false, playing: false, isPlaying: false, track: null });
+            }
+            if (apiRes.status === 204 || !apiRes.data || !apiRes.data.item) {
+                return sendJson(res, 200, {
+                    ok: true,
+                    connected: true,
+                    hostname,
+                    playing: false,
+                    isPlaying: false,
+                    shuffle: !!apiRes.data?.shuffle_state,
+                    repeat: apiRes.data?.repeat_state || 'off',
+                    volume: Number.isFinite(apiRes.data?.device?.volume_percent) ? apiRes.data.device.volume_percent : null,
+                    deviceId: apiRes.data?.device?.id || null,
+                    deviceName: apiRes.data?.device?.name || null,
+                    deviceType: apiRes.data?.device?.type || null,
+                    contextUri: apiRes.data?.context?.uri || null,
+                    progressMs: 0,
+                    durationMs: 0,
+                    track: null
+                });
+            }
+            const item = apiRes.data.item;
+            const normalized = normalizeSpotifyTrack(item);
+            const isPlaying = !!apiRes.data.is_playing;
+            const track = {
+                id: normalized.id,
+                uri: normalized.uri,
+                name: normalized.name,
+                artist: normalized.artist,
+                artistIds: normalized.artistIds,
+                artistUrl: normalized.artistUrl,
+                album: normalized.album,
+                albumId: normalized.albumId,
+                albumUrl: normalized.albumUrl,
+                albumArt: normalized.albumArt,
+                url: normalized.url
+            };
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                try {
+                    mainWindow.webContents.send('spotify-track-updated', { ...track, isPlaying });
+                } catch { /* ignore */ }
+            }
+            return sendJson(res, 200, {
+                ok: true,
+                connected: true,
+                hostname,
+                playing: isPlaying,
+                isPlaying,
+                shuffle: !!apiRes.data.shuffle_state,
+                repeat: apiRes.data.repeat_state || 'off',
+                volume: Number.isFinite(apiRes.data.device?.volume_percent) ? apiRes.data.device.volume_percent : null,
+                deviceId: apiRes.data.device?.id || null,
+                deviceName: apiRes.data.device?.name || null,
+                deviceType: apiRes.data.device?.type || null,
+                contextUri: apiRes.data.context?.uri || null,
+                progressMs: Number(apiRes.data.progress_ms) || 0,
+                durationMs: Number(item.duration_ms) || 0,
+                track
+            });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/liked') {
+            const trackId = String(parsedUrl.searchParams.get('id') || '').trim();
+            if (!SUNBIRD_SPOTIFY_ID_RE.test(trackId)) {
+                return sendJson(res, 400, { ok: false, error: 'Invalid track id' });
+            }
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest(`/me/tracks/contains?ids=${encodeURIComponent(trackId)}`, 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300) {
+                return sendJson(res, 200, {
+                    ok: true,
+                    id: trackId,
+                    liked: Array.isArray(apiRes.data) && apiRes.data[0] === true
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/devices') {
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest('/me/player/devices', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300) {
+                const rawDevices = Array.isArray(apiRes.data?.devices) ? apiRes.data.devices : [];
+                return sendJson(res, 200, {
+                    ok: true,
+                    hostname: require('os').hostname() || '',
+                    devices: rawDevices.map(d => ({
+                        id: d.id || null,
+                        name: d.name || 'Device',
+                        type: d.type || 'Unknown',
+                        isActive: !!d.is_active,
+                        isRestricted: !!d.is_restricted,
+                        volume: Number.isFinite(d.volume_percent) ? d.volume_percent : null
+                    }))
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/queue') {
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest('/me/player/queue', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300) {
+                const currentlyPlaying = normalizeSpotifyTrack(apiRes.data?.currently_playing);
+                const queueItems = Array.isArray(apiRes.data?.queue)
+                    ? apiRes.data.queue.slice(0, 25).map(normalizeSpotifyTrack).filter(Boolean)
+                    : [];
+                return sendJson(res, 200, {
+                    ok: true,
+                    currentlyPlaying,
+                    queue: queueItems
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/playlists') {
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest('/me/playlists?limit=30', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300) {
+                const rawItems = Array.isArray(apiRes.data?.items) ? apiRes.data.items : [];
+                return sendJson(res, 200, {
+                    ok: true,
+                    playlists: rawItems.filter(Boolean).map(p => ({
+                        id: p.id || null,
+                        name: p.name || 'Playlist',
+                        uri: p.uri || null,
+                        tracksTotal: Number(p.tracks?.total) || 0,
+                        owner: p.owner?.display_name || p.owner?.id || '',
+                        image: Array.isArray(p.images) && p.images[0]?.url ? p.images[0].url : null,
+                        url: p.external_urls?.spotify || null
+                    }))
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/recent') {
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest('/me/player/recently-played?limit=5', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300) {
+                const rawItems = Array.isArray(apiRes.data?.items) ? apiRes.data.items : [];
+                return sendJson(res, 200, {
+                    ok: true,
+                    items: rawItems
+                        .map(entry => {
+                            const t = normalizeSpotifyTrack(entry?.track);
+                            if (!t) return null;
+                            return { ...t, playedAt: entry?.played_at || null };
+                        })
+                        .filter(Boolean)
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'GET' && pathname === '/api/sunbird/spotify/profile') {
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            const apiRes = await spotifyApiRequest('/me', 'GET');
+            if (apiRes.status === 401) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            if (apiRes.status >= 200 && apiRes.status < 300 && apiRes.data) {
+                return sendJson(res, 200, {
+                    ok: true,
+                    displayName: apiRes.data.display_name || '',
+                    product: apiRes.data.product || '',
+                    id: apiRes.data.id || ''
+                });
+            }
+            return sendJson(res, 502, { ok: false, error: `Spotify API HTTP ${apiRes.status}` });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/spotify/control') {
+            const body = await readHttpJsonBody(req);
+            const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+            if (!SUNBIRD_SPOTIFY_ACTIONS.has(action)) {
+                return sendJson(res, 400, { ok: false, error: 'Invalid Spotify action' });
+            }
+            if (action === 'open_app') {
+                focusMainWindow();
+                return sendJson(res, 200, { ok: true, action });
+            }
+            if (!(spotifyTokens.accessToken || spotifyTokens.refreshToken)) {
+                return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+            }
+            let apiRes;
+            if (action === 'play') {
+                apiRes = await spotifyApiRequest('/me/player/play', 'PUT');
+            } else if (action === 'pause') {
+                apiRes = await spotifyApiRequest('/me/player/pause', 'PUT');
+            } else if (action === 'next') {
+                apiRes = await spotifyApiRequest('/me/player/next', 'POST');
+            } else if (action === 'previous' || action === 'prev') {
+                apiRes = await spotifyApiRequest('/me/player/previous', 'POST');
+            } else if (action === 'toggle') {
+                const current = await spotifyApiRequest('/me/player', 'GET');
+                const currentlyPlaying = !!current.data?.is_playing;
+                apiRes = await spotifyApiRequest(currentlyPlaying ? '/me/player/pause' : '/me/player/play', 'PUT');
+            } else if (action === 'shuffle') {
+                const state = Boolean(body.state);
+                apiRes = await spotifyApiRequest(`/me/player/shuffle?state=${state ? 'true' : 'false'}`, 'PUT');
+            } else if (action === 'repeat') {
+                const repeatState = typeof body.state === 'string' && SUNBIRD_REPEAT_STATES.has(body.state) ? body.state : 'off';
+                apiRes = await spotifyApiRequest(`/me/player/repeat?state=${repeatState}`, 'PUT');
+            } else if (action === 'seek') {
+                const rawPos = Number(body.positionMs);
+                if (!Number.isFinite(rawPos) || rawPos < 0) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid positionMs' });
+                }
+                const pos = Math.max(0, Math.floor(rawPos));
+                apiRes = await spotifyApiRequest(`/me/player/seek?position_ms=${pos}`, 'PUT');
+            } else if (action === 'volume') {
+                const rawVol = Number(body.volumePercent);
+                if (!Number.isFinite(rawVol) || rawVol < 0 || rawVol > 100) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid volumePercent (0-100)' });
+                }
+                const vol = Math.floor(rawVol);
+                apiRes = await spotifyApiRequest(`/me/player/volume?volume_percent=${vol}`, 'PUT');
+            } else if (action === 'like') {
+                const trackId = typeof body.trackId === 'string' ? body.trackId.trim() : '';
+                if (!SUNBIRD_SPOTIFY_ID_RE.test(trackId)) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid trackId' });
+                }
+                apiRes = await spotifyApiRequest(`/me/tracks?ids=${encodeURIComponent(trackId)}`, 'PUT');
+            } else if (action === 'unlike') {
+                const trackId = typeof body.trackId === 'string' ? body.trackId.trim() : '';
+                if (!SUNBIRD_SPOTIFY_ID_RE.test(trackId)) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid trackId' });
+                }
+                apiRes = await spotifyApiRequest(`/me/tracks?ids=${encodeURIComponent(trackId)}`, 'DELETE');
+            } else if (action === 'play_uri') {
+                const uri = typeof body.uri === 'string' ? body.uri.trim() : '';
+                const contextUri = typeof body.contextUri === 'string' ? body.contextUri.trim() : '';
+                const hasTrackUri = SUNBIRD_TRACK_URI_RE.test(uri);
+                const hasContextUri = SUNBIRD_CONTEXT_URI_RE.test(contextUri);
+                if (!hasTrackUri && !hasContextUri) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid uri or contextUri' });
+                }
+                const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+                if (deviceId && !SUNBIRD_DEVICE_ID_RE.test(deviceId)) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid deviceId' });
+                }
+                const query = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
+                const payload = hasTrackUri ? { uris: [uri] } : { context_uri: contextUri };
+                apiRes = await spotifyApiRequest(`/me/player/play${query}`, 'PUT', payload);
+            } else if (action === 'transfer') {
+                const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+                if (!SUNBIRD_DEVICE_ID_RE.test(deviceId)) {
+                    return sendJson(res, 400, { ok: false, error: 'Invalid deviceId' });
+                }
+                const play = body.play !== false;
+                apiRes = await spotifyApiRequest('/me/player', 'PUT', { device_ids: [deviceId], play });
+            } else if (action === 'smart_play') {
+                const devRes = await spotifyApiRequest('/me/player/devices', 'GET');
+                if (devRes.status === 401) {
+                    return sendJson(res, 401, { ok: false, error: 'Spotify not authenticated in Solari App' });
+                }
+                const devices = Array.isArray(devRes.data?.devices) ? devRes.data.devices : [];
+                if (devices.length === 0) {
+                    return sendJson(res, 200, { ok: false, code: 'no_devices', error: 'No Spotify Connect devices available' });
+                }
+                const preferredDeviceId = (typeof body.preferredDeviceId === 'string' && SUNBIRD_DEVICE_ID_RE.test(body.preferredDeviceId.trim()))
+                    ? body.preferredDeviceId.trim()
+                    : null;
+                const target = resolveSpotifyComputerDevice(devices, body.preferCurrentComputer !== false, preferredDeviceId);
+                if (!target || !target.id) {
+                    return sendJson(res, 200, { ok: false, code: 'no_devices', error: 'No Spotify Connect devices available' });
+                }
+                apiRes = await spotifyApiRequest('/me/player', 'PUT', { device_ids: [target.id], play: true });
+                const lastTrackUri = (typeof body.lastTrackUri === 'string' && SUNBIRD_TRACK_URI_RE.test(body.lastTrackUri.trim()))
+                    ? body.lastTrackUri.trim()
+                    : null;
+                if (lastTrackUri) {
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                    const checkRes = await spotifyApiRequest('/me/player', 'GET');
+                    if (!checkRes.data || !checkRes.data.is_playing) {
+                        await spotifyApiRequest(`/me/player/play?device_id=${encodeURIComponent(target.id)}`, 'PUT', { uris: [lastTrackUri] });
+                    }
+                }
+                return sendJson(res, 200, {
+                    ok: true,
+                    action: 'smart_play',
+                    device: {
+                        id: target.id,
+                        name: target.name || 'Device',
+                        type: target.type || 'Unknown',
+                        volume: Number.isFinite(target.volume_percent) ? target.volume_percent : null
+                    }
+                });
+            }
+            if (apiRes && (apiRes.status === 200 || apiRes.status === 202 || apiRes.status === 204)) {
+                return sendJson(res, 200, { ok: true, action });
+            }
+            const status = apiRes?.status === 401 ? 401 : 502;
+            return sendJson(res, status, { ok: false, error: apiRes?.error || `Spotify API HTTP ${apiRes?.status || 500}` });
+        }
+
+        // ===== NOTES ENDPOINTS (shared with BetterDiscord SolariNotes) =====
+        if (req.method === 'GET' && pathname === '/api/sunbird/notes') {
+            const notes = readNotesFileSafe();
+            return sendJson(res, 200, { ok: true, content: notes.content, lastUpdated: notes.lastUpdated });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/notes') {
+            const body = await readHttpJsonBody(req);
+            const rawText = typeof body.text === 'string'
+                ? body.text
+                : (typeof body.content === 'string' ? body.content : null);
+            if (rawText === null) {
+                return sendJson(res, 400, { ok: false, error: 'Missing text/content string' });
+            }
+            if (rawText.length > SUNBIRD_MAX_NOTES_LENGTH) {
+                return sendJson(res, 413, { ok: false, error: 'Notes content too large' });
+            }
+            const mode = body.mode === 'replace' ? 'replace' : (body.mode === 'append' ? 'append' : (typeof body.content === 'string' && typeof body.text !== 'string' ? 'replace' : 'append'));
+            const existing = readNotesFileSafe().content;
+            const nextContent = mode === 'replace'
+                ? rawText
+                : (existing ? `${existing.trimEnd()}\n${rawText}` : rawText);
+            const saved = writeNotesFileSafe(nextContent);
+            return sendJson(res, 200, { ok: true, length: saved.content.length, lastUpdated: saved.lastUpdated });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/sunbird/notes/open') {
+            focusMainWindow();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                try {
+                    mainWindow.webContents.send('open-notes-panel');
+                } catch { /* ignore */ }
+            }
+            return sendJson(res, 200, { ok: true });
+        }
+
+        // ===== TRANSLATE HELPER ENDPOINT =====
+        if (req.method === 'POST' && pathname === '/api/sunbird/translate') {
+            const body = await readHttpJsonBody(req);
+            const text = typeof body.text === 'string' ? body.text.trim() : '';
+            const targetLang = typeof body.targetLang === 'string' ? body.targetLang.trim() : 'pt';
+            if (!text) {
+                return sendJson(res, 400, { ok: false, error: 'Missing text' });
+            }
+            if (text.length > SUNBIRD_MAX_TRANSLATE_LENGTH) {
+                return sendJson(res, 413, { ok: false, error: 'Text too long to translate' });
+            }
+            if (!/^[a-z]{2}(-[A-Z]{2})?$/.test(targetLang)) {
+                return sendJson(res, 400, { ok: false, error: 'Invalid targetLang' });
+            }
+            const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
+            const trRes = await netRequestJson(url, { method: 'GET', timeoutMs: 8000 });
+            if (trRes.status !== 200 || !Array.isArray(trRes.data) || !Array.isArray(trRes.data[0])) {
+                return sendJson(res, 502, { ok: false, error: `Translation upstream HTTP ${trRes.status}` });
+            }
+            const translated = trRes.data[0].map(seg => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '')).join('');
+            const sourceLang = typeof trRes.data[2] === 'string' ? trRes.data[2] : 'auto';
+            return sendJson(res, 200, { ok: true, translated, sourceLang, targetLang });
+        }
+
+        return sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (e) {
+        const msg = e && e.message ? e.message : 'Internal bridge error';
+        const code = msg === 'Request body too large' ? 413 : msg === 'Invalid JSON body' ? 400 : 500;
+        return sendJson(res, code, { ok: false, error: msg });
+    }
+}
+
+function broadcastLoaderEnvironment(env, force = false) {
+    if (!env) return;
+    const connectedKey = Array.isArray(env.sunbird?.connectedPlugins)
+        ? env.sunbird.connectedPlugins.map(p => `${p.id}:${p.version}`).sort().join(',')
+        : '';
+    const installedMap = env.sunbird?.installedPlugins || {};
+    const installedKey = SUNBIRD_PLUGIN_FILES
+        .map(f => {
+            const st = installedMap[f];
+            return st ? `${f}:${st.installed ? 1 : 0}:${st.upToDate ? 1 : 0}:${st.disabledInSunbird ? 1 : 0}` : `${f}:0:0:0`;
+        })
+        .join(',');
+    const key = [
+        env.activeType,
+        env.supportedLoader,
+        env.flavor || '',
+        env.detectionSource,
+        env.hasLegacyInstalled ? '1' : '0',
+        env.hasPhoenixInstalled ? '1' : '0',
+        env.runningProcess ? '1' : '0',
+        env.sunbird?.installed ? '1' : '0',
+        env.sunbird?.running ? '1' : '0',
+        env.sunbird?.bridgeActive ? '1' : '0',
+        env.sunbird?.bridgeConnected ? '1' : '0',
+        connectedKey,
+        installedKey,
+        env.sunbird?.pluginsDir || '',
+        env.sunbird?.bridgePort || '',
+        env.betterdiscord?.smConnected ? '1' : '0'
+    ].join('|');
+
+    if (!force && cachedLoaderEnvKey === key) return;
+    cachedLoaderEnvKey = key;
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('loader-environment-update', env);
+    }
+}
+
+ipcMain.handle('loader:get-environment', async (event, forceRefresh = false) => {
+    const env = await detectLoaderEnvironment(!!forceRefresh);
+    broadcastLoaderEnvironment(env, true);
+    return env;
+});
+
+const SUNBIRD_DEV_ONLY_ERROR = 'Sunbird/Phoenix preview is only available in development mode.';
+
+ipcMain.handle('sunbird:get-status', async () => {
+    if (!isPhoenixPreviewEnabled()) {
+        return {
+            installed: false,
+            supported: false,
+            activeType: 'legacy',
+            phoenixPreviewEnabled: false
+        };
+    }
+    const env = await detectLoaderEnvironment(false);
+    return {
+        ...env.sunbird,
+        activeType: env.activeType,
+        supported: env.supportedLoader === 'sunbird',
+        phoenixPreviewEnabled: true
+    };
+});
+
+ipcMain.handle('sunbird:open-folder', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const info = detectSunbirdInstallation();
+        if (!info.installed || !info.path) {
+            return { success: false, error: 'Sunbird folder not found.' };
+        }
+        const err = await shell.openPath(info.path);
+        if (err) return { success: false, error: err };
+        return { success: true, path: info.path };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:open-plugin-folder', async (event, fileName) => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const pluginPath = getSunbirdPluginFilePath(fileName);
+        if (!pluginPath || !fs.existsSync(pluginPath)) {
+            return { success: false, error: 'Plugin file not found.' };
+        }
+        shell.showItemInFolder(pluginPath);
+        return { success: true, path: pluginPath };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:copy-plugin-path', async (event, fileName) => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const { clipboard } = require('electron');
+        const pluginPath = getSunbirdPluginFilePath(fileName);
+        if (!pluginPath || !fs.existsSync(pluginPath)) {
+            return { success: false, error: 'Plugin file not found.' };
+        }
+        clipboard.writeText(pluginPath);
+        return { success: true, path: pluginPath };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:install-plugin', async (event, fileName) => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        if (typeof fileName !== 'string' || !SUNBIRD_PLUGIN_FILES.includes(fileName)) {
+            return { success: false, error: 'Invalid Sunbird plugin file.' };
+        }
+        const sourcePath = getSunbirdPluginFilePath(fileName);
+        if (!sourcePath || !fs.existsSync(sourcePath)) {
+            return { success: false, error: 'Source plugin file not found.' };
+        }
+        const pluginsDir = getSunbirdPluginsDir();
+        if (!pluginsDir || path.basename(pluginsDir).toLowerCase() !== 'plugins') {
+            return { success: false, error: 'Sunbird plugins folder not found. Install/launch Sunbird first.' };
+        }
+
+        fs.mkdirSync(pluginsDir, { recursive: true });
+        const targetPath = path.join(pluginsDir, fileName);
+        const tmpPath = path.join(pluginsDir, `.solari-${fileName}.pending`);
+        const content = fs.readFileSync(sourcePath);
+        fs.writeFileSync(tmpPath, content);
+        fs.renameSync(tmpPath, targetPath);
+
+        const env = await detectLoaderEnvironment(false);
+        broadcastLoaderEnvironment(env, true);
+        const disabledInSunbird = isPluginDisabledInSunbird(pluginsDir, fileName);
+        return {
+            success: true,
+            fileName,
+            targetPath,
+            pluginsDir,
+            disabledInSunbird,
+            restartRequired: !!(env.runningProcess && env.activeType === 'phoenix'),
+            env
+        };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:uninstall-plugin', async (event, fileName) => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        if (typeof fileName !== 'string' || !SUNBIRD_PLUGIN_FILES.includes(fileName)) {
+            return { success: false, error: 'Invalid Sunbird plugin file.' };
+        }
+        const pluginsDir = getSunbirdPluginsDir();
+        if (!pluginsDir || path.basename(pluginsDir).toLowerCase() !== 'plugins') {
+            return { success: false, error: 'Sunbird plugins folder not found.' };
+        }
+        const targetPath = path.join(pluginsDir, fileName);
+        if (path.dirname(targetPath) !== pluginsDir) {
+            return { success: false, error: 'Invalid destination path.' };
+        }
+        if (fs.existsSync(targetPath)) {
+            fs.unlinkSync(targetPath);
+        }
+        const env = await detectLoaderEnvironment(false);
+        broadcastLoaderEnvironment(env, true);
+        return {
+            success: true,
+            fileName,
+            targetPath,
+            restartRequired: !!(env.runningProcess && env.activeType === 'phoenix'),
+            env
+        };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:open-sunbird-plugins-folder', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const pluginsDir = getSunbirdPluginsDir();
+        if (!pluginsDir) {
+            return { success: false, error: 'Sunbird plugins folder not found.' };
+        }
+        fs.mkdirSync(pluginsDir, { recursive: true });
+        const err = await shell.openPath(pluginsDir);
+        if (err) return { success: false, error: err };
+        return { success: true, path: pluginsDir };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:open-pilot-folder', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const pluginPath = getSunbirdPilotPluginPath();
+        if (!pluginPath || !fs.existsSync(pluginPath)) {
+            return { success: false, error: 'Pilot plugin file not found.' };
+        }
+        shell.showItemInFolder(pluginPath);
+        return { success: true, path: pluginPath };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:copy-pilot-path', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const { clipboard } = require('electron');
+        const pluginPath = getSunbirdPilotPluginPath();
+        if (!pluginPath || !fs.existsSync(pluginPath)) {
+            return { success: false, error: 'Pilot plugin file not found.' };
+        }
+        clipboard.writeText(pluginPath);
+        return { success: true, path: pluginPath };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+const SUNBIRD_RELEASE_API_URL = 'https://api.github.com/repos/sunbird-tools/sunbird/releases/latest';
+const SUNBIRD_CACHE_MS = 15 * 60 * 1000;
+const SUNBIRD_MAX_LAUNCHER_BYTES = 25 * 1024 * 1024; // 25 MB safety cap (real launcher is ~1 MB)
+let cachedSunbirdRelease = null;
+let cachedSunbirdReleaseAt = 0;
+
+function getSunbirdAssetName() {
+    return process.arch === 'arm64'
+        ? 'sunbird-windows-aarch64.exe'
+        : 'sunbird-windows-x86_64.exe';
+}
+
+async function fetchSunbirdLatestRelease(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedSunbirdRelease && (now - cachedSunbirdReleaseAt) < SUNBIRD_CACHE_MS) {
+        return cachedSunbirdRelease;
+    }
+
+    const raw = await new Promise((resolve, reject) => {
+        const req = net.request({
+            url: SUNBIRD_RELEASE_API_URL,
+            method: 'GET',
+            redirect: 'follow',
+            headers: {
+                'User-Agent': CONSTANTS.APP_USER_AGENT || 'Solari-App',
+                'Accept': 'application/vnd.github+json'
+            }
+        });
+        req.on('response', (res) => {
+            const chunks = [];
+            let total = 0;
+            res.on('data', (chunk) => {
+                total += chunk.length;
+                if (total > 2 * 1024 * 1024) {
+                    req.abort();
+                    reject(new Error('GitHub API response too large.'));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            res.on('end', () => {
+                if (res.statusCode !== 200) {
+                    reject(new Error(`GitHub API HTTP ${res.statusCode}`));
+                    return;
+                }
+                try {
+                    resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                } catch (e) {
+                    reject(new Error(`Invalid GitHub API JSON: ${e.message}`));
+                }
+            });
+        });
+        req.on('error', reject);
+        req.end();
+    });
+
+    const assetName = getSunbirdAssetName();
+    const assets = Array.isArray(raw?.assets) ? raw.assets : [];
+    const asset = assets.find(a => a && a.name === assetName);
+    if (!asset || typeof asset.browser_download_url !== 'string' || !asset.browser_download_url.startsWith('https://')) {
+        throw new Error(`Release asset not found for architecture: ${assetName}`);
+    }
+
+    let sha256 = null;
+    if (typeof asset.digest === 'string' && /^sha256:[0-9a-f]{64}$/i.test(asset.digest.trim())) {
+        sha256 = asset.digest.trim().slice(7).toLowerCase();
+    }
+
+    const releaseInfo = {
+        tagName: typeof raw.tag_name === 'string' ? raw.tag_name.trim() : null,
+        version: typeof raw.tag_name === 'string' ? raw.tag_name.trim().replace(/^v/i, '') : null,
+        publishedAt: raw.published_at || null,
+        assetName,
+        downloadUrl: asset.browser_download_url,
+        size: Number.isFinite(asset.size) ? asset.size : null,
+        sha256
+    };
+
+    cachedSunbirdRelease = releaseInfo;
+    cachedSunbirdReleaseAt = now;
+    return releaseInfo;
+}
+
+function downloadFileWithSha256(url, destPath, expectedSha256, maxBytes = SUNBIRD_MAX_LAUNCHER_BYTES) {
+    return new Promise((resolve, reject) => {
+        const tmpPath = `${destPath}.part`;
+        const cleanupTmp = () => {
+            try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+        };
+
+        const req = net.request({
+            url,
+            method: 'GET',
+            redirect: 'follow',
+            headers: {
+                'User-Agent': CONSTANTS.APP_USER_AGENT || 'Solari-App'
+            }
+        });
+
+        let settled = false;
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupTmp();
+            reject(err);
+        };
+
+        req.on('response', (res) => {
+            if (res.statusCode !== 200) {
+                fail(new Error(`Download failed with HTTP ${res.statusCode}`));
+                return;
+            }
+
+            const contentLengthHeader = res.headers && (res.headers['content-length'] || res.headers['Content-Length']);
+            const declaredLength = contentLengthHeader ? Number(Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader) : 0;
+            if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+                req.abort();
+                fail(new Error(`File exceeds max allowed size (${maxBytes} bytes).`));
+                return;
+            }
+
+            const hash = crypto.createHash('sha256');
+            const out = fs.createWriteStream(tmpPath);
+            let received = 0;
+
+            res.on('data', (chunk) => {
+                if (settled) return;
+                received += chunk.length;
+                if (received > maxBytes) {
+                    out.destroy();
+                    req.abort();
+                    fail(new Error(`Download exceeded max allowed size (${maxBytes} bytes).`));
+                    return;
+                }
+                hash.update(chunk);
+                if (!out.write(chunk)) {
+                    res.pause();
+                    out.once('drain', () => res.resume());
+                }
+            });
+
+            res.on('error', (err) => {
+                out.destroy();
+                fail(err);
+            });
+
+            out.on('error', fail);
+
+            res.on('end', () => {
+                if (settled) return;
+                out.end(() => {
+                    try {
+                        if (received === 0) {
+                            fail(new Error('Downloaded file is empty.'));
+                            return;
+                        }
+                        const actualSha256 = hash.digest('hex').toLowerCase();
+                        if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
+                            fail(new Error(`SHA-256 mismatch! Expected ${expectedSha256}, got ${actualSha256}`));
+                            return;
+                        }
+                        fs.renameSync(tmpPath, destPath);
+                        settled = true;
+                        resolve({ path: destPath, bytes: received, sha256: actualSha256, verified: !!expectedSha256 });
+                    } catch (err) {
+                        fail(err);
+                    }
+                });
+            });
+        });
+
+        req.on('error', fail);
+        req.end();
+    });
+}
+
+ipcMain.handle('sunbird:check-update', async (event, forceRefresh = false) => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const release = await fetchSunbirdLatestRelease(!!forceRefresh);
+        const local = detectSunbirdInstallation();
+        return {
+            success: true,
+            latestTag: release.tagName,
+            latestVersion: release.version,
+            assetName: release.assetName,
+            size: release.size,
+            hasDigest: !!release.sha256,
+            localInstalled: local.installed,
+            localVersion: local.version
+        };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:install', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const env = await detectLoaderEnvironment(true);
+        if (env.supportedLoader !== 'sunbird') {
+            return { success: false, error: 'Sunbird can only be installed while Discord Phoenix is active.' };
+        }
+
+        const release = await fetchSunbirdLatestRelease(true);
+        if (!release.sha256) {
+            return { success: false, error: 'Official release is missing SHA-256 digest; refusing unverified install.' };
+        }
+
+        const stagingDir = path.join(require('os').tmpdir(), 'solari-sunbird-installer');
+        if (!fs.existsSync(stagingDir)) {
+            fs.mkdirSync(stagingDir, { recursive: true });
+        }
+        const stagingExe = path.join(stagingDir, release.assetName);
+
+        const dlResult = await downloadFileWithSha256(release.downloadUrl, stagingExe, release.sha256);
+        console.log(`[Sunbird] Downloaded ${release.assetName} (${dlResult.bytes} bytes, sha256 verified=${dlResult.verified})`);
+
+        // Sunbird launcher self-installs into %LOCALAPPDATA%\Sunbird, creates shortcuts,
+        // fetches/verifies the Phoenix DLL, and launches Discord Phoenix.
+        const child = spawn(stagingExe, [], {
+            cwd: stagingDir,
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: false
+        });
+        child.unref();
+
+        // Schedule refreshed detection so the UI picks up %LOCALAPPDATA%\Sunbird
+        setTimeout(async () => {
+            try {
+                cachedProcessInfoAt = 0;
+                const updated = await detectLoaderEnvironment(true);
+                broadcastLoaderEnvironment(updated, true);
+            } catch {
+                // Ignore transient refresh error
+            }
+        }, 3500);
+
+        return {
+            success: true,
+            version: release.version,
+            tagName: release.tagName,
+            assetName: release.assetName,
+            verified: dlResult.verified,
+            bytes: dlResult.bytes
+        };
+    } catch (e) {
+        console.error('[Sunbird] Install error:', e);
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:uninstall', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const env = await detectLoaderEnvironment(true);
+        if (env.supportedLoader !== 'sunbird') {
+            return { success: false, error: 'Sunbird uninstall is only available while Discord Phoenix is active.' };
+        }
+        const info = detectSunbirdInstallation();
+        if (!info.installed || !info.exePath) {
+            return { success: false, error: 'Sunbird installation not found.' };
+        }
+
+        // Stop Sunbird and Discord Phoenix so Windows releases the lock on phoenix.dll
+        // (avoids "os error 5: Acesso negado" during --uninstall).
+        await new Promise((resolve) => {
+            exec(
+                'taskkill /F /IM sunbird.exe /T >nul 2>&1 & taskkill /F /IM Discord.exe /T >nul 2>&1 & taskkill /F /IM DiscordCanary.exe /T >nul 2>&1 & taskkill /F /IM DiscordPTB.exe /T >nul 2>&1',
+                () => setTimeout(resolve, 1500)
+            );
+        });
+
+        // Copy sunbird.exe to %TEMP% before running --uninstall so it can delete
+        // %LOCALAPPDATA%\Sunbird itself without hitting a Windows self-lock.
+        // Do NOT set windowsHide: true — Sunbird displays a native MessageBoxW result dialog.
+        const stagingDir = path.join(require('os').tmpdir(), 'solari-sunbird-installer');
+        if (!fs.existsSync(stagingDir)) {
+            fs.mkdirSync(stagingDir, { recursive: true });
+        }
+        const tempUninstaller = path.join(stagingDir, `sunbird-uninstall-${Date.now()}.exe`);
+        fs.copyFileSync(info.exePath, tempUninstaller);
+
+        const cleanupTempUninstaller = () => {
+            try { if (fs.existsSync(tempUninstaller)) fs.unlinkSync(tempUninstaller); } catch { /* ignore */ }
+        };
+
+        const child = spawn(tempUninstaller, ['--uninstall'], {
+            cwd: stagingDir,
+            detached: false,
+            stdio: 'ignore',
+            windowsHide: false
+        });
+
+        await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                resolve();
+            };
+            child.once('exit', finish);
+            child.once('error', finish);
+            // Safety fallback in case the user leaves the native MessageBox open
+            setTimeout(finish, 45000);
+        });
+
+        cleanupTempUninstaller();
+
+        // Double-check cleanup strictly scoped to %LOCALAPPDATA%\Sunbird
+        if (info.path && path.basename(info.path) === 'Sunbird' && fs.existsSync(info.path)) {
+            try {
+                fs.rmSync(info.path, { recursive: true, force: true });
+            } catch {
+                // Leave stillInstalled=true so UI informs the user cleanly
+            }
+        }
+
+        cachedProcessInfoAt = 0;
+        const updated = await detectLoaderEnvironment(true);
+        broadcastLoaderEnvironment(updated, true);
+
+        return {
+            success: true,
+            stillInstalled: updated.sunbird.installed
+        };
+    } catch (e) {
+        console.error('[Sunbird] Uninstall error:', e);
+        return { success: false, error: e.message };
+    }
+});
+
+ipcMain.handle('sunbird:launch', async () => {
+    if (!isPhoenixPreviewEnabled()) return { success: false, error: SUNBIRD_DEV_ONLY_ERROR };
+    try {
+        const env = await detectLoaderEnvironment(true);
+        if (env.supportedLoader !== 'sunbird') {
+            return { success: false, error: 'Sunbird is only available when Discord Phoenix is active.' };
+        }
+        if (!env.sunbird.installed || !env.sunbird.exePath) {
+            return { success: false, error: 'Sunbird executable not found.' };
+        }
+        const child = spawn(env.sunbird.exePath, [], {
+            cwd: path.dirname(env.sunbird.exePath),
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: false
+        });
+        child.unref();
+        return { success: true };
+    } catch (e) {
+        return { success: false, error: e.message };
+    }
+});
 
 // Reusable logic for BetterDiscord Check (v1.8.2 — with pending-update and Phoenix detection)
 
@@ -4533,6 +6867,15 @@ function startBDBackgroundPolling() {
         const { status, ...extra } = result;
         broadcastBDStatus(status, extra);
 
+        if (isPhoenixPreviewEnabled()) {
+            try {
+                const loaderEnv = await detectLoaderEnvironment(false);
+                broadcastLoaderEnvironment(loaderEnv);
+            } catch {
+                // Ignore transient loader detection errors
+            }
+        }
+
         // Update runtime status (including discordRunning) periodically
         if (mainWindow && !mainWindow.isDestroyed()) {
             const isManagerActive = !!solariManagerWsId;
@@ -4575,6 +6918,17 @@ function startBDBackgroundPolling() {
             performBDRepair();
         }
     }, interval);
+    if (isPhoenixPreviewEnabled()) {
+        // Run an immediate initial loader environment check (non-blocking)
+        setTimeout(async () => {
+            try {
+                const loaderEnv = await detectLoaderEnvironment(false);
+                broadcastLoaderEnvironment(loaderEnv, true);
+            } catch {
+                // Ignore transient startup detection error
+            }
+        }, 1500);
+    }
     console.log(`[Solari] BD Auto-Repair Poller started (${interval}ms interval)`);
 }
 
@@ -4673,7 +7027,7 @@ async function actualInstallBDLogic() {
         if (!fs.existsSync(coreSubDir)) return { success: false, error: 'discord_desktop_core subfolder not found' };
         const injectionTarget = path.join(coreSubDir, 'index.js');
 
-        const { exec, spawn } = require('child_process');
+        const { exec, execFile, spawn } = require('child_process');
         // Use more robust kill command
         await new Promise((resolve) => exec('taskkill /F /IM Discord.exe /T || powershell -Command "Get-Process Discord -ErrorAction SilentlyContinue | Stop-Process -Force"', () => setTimeout(resolve, 2500)));
 
@@ -4698,6 +7052,12 @@ async function actualInstallBDLogic() {
 }
 
 ipcMain.handle('plugin:install-bd', async () => {
+    if (isPhoenixPreviewEnabled()) {
+        const env = await detectLoaderEnvironment(true);
+        if (env.activeType === 'phoenix') {
+            return { success: false, error: 'BetterDiscord is not compatible with Discord Phoenix. Use the Sunbird tab instead.' };
+        }
+    }
     return await actualInstallBDLogic();
 });
 
@@ -4991,6 +7351,7 @@ ipcMain.handle('soundboard:get-audio-devices', async () => {
 });
 
 ipcMain.handle('soundboard:get-sounds', () => {
+    ensureSoundSystemInitialized();
     if (!soundBoard) return [];
     return soundBoard.sounds.map(s => ({
         id: s.id,
@@ -5008,6 +7369,7 @@ ipcMain.handle('soundboard:get-sounds', () => {
 });
 
 ipcMain.handle('soundboard:get-settings', () => {
+    ensureSoundSystemInitialized();
     return soundBoard ? soundBoard.settings : null;
 });
 
@@ -5026,6 +7388,7 @@ ipcMain.handle('soundboard:pick-file', async () => {
 
 ipcMain.handle('soundboard:add-sound', async (event, sourcePath, name, category) => {
     try {
+        ensureSoundSystemInitialized();
         if (!soundBoard) throw new Error('SoundBoard not initialized');
         const sound = soundBoard.addSound(sourcePath, name, category);
         saveData();
@@ -5098,6 +7461,7 @@ ipcMain.handle('soundboard:update-settings', async (event, settings) => {
 
 ipcMain.handle('soundboard:play', async (event, soundId) => {
     try {
+        ensureSoundSystemInitialized();
         if (!soundBoard || !soundServer) {
             throw new Error('SoundBoard not initialized');
         }
@@ -5141,18 +7505,21 @@ ipcMain.handle('soundboard:toggle-favorite', async (event, soundId) => {
 
 // Get favorites
 ipcMain.handle('soundboard:get-favorites', () => {
+    ensureSoundSystemInitialized();
     if (!soundBoard) return [];
     return soundBoard.getFavorites();
 });
 
 // Get play history
 ipcMain.handle('soundboard:get-history', () => {
+    ensureSoundSystemInitialized();
     if (!soundBoard) return [];
     return soundBoard.playHistory;
 });
 
 // Stop all sounds
 ipcMain.handle('soundboard:stop-all', async () => {
+    ensureSoundSystemInitialized();
     if (CONSTANTS.DEBUG_MODE) console.log('[SoundBoard IPC] stop-all invoked');
     try {
         broadcastToWebSocketClients({
@@ -5167,6 +7534,7 @@ ipcMain.handle('soundboard:stop-all', async () => {
 
 // Get categories
 ipcMain.handle('soundboard:get-categories', () => {
+    ensureSoundSystemInitialized();
     if (!soundBoard) return ['default', 'custom'];
     return soundBoard.categories;
 });
@@ -5555,10 +7923,8 @@ function initializeWebSocketServer() {
                             : null;
 
                         // Forward browser extension status to desktop UI
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            data.version = extensionVersion;
-                            mainWindow.webContents.send('extension-status-update', data);
-                        }
+                        data.version = extensionVersion;
+                        sendToMainWindow('extension-status-update', data);
                         break;
 
                     // ===== SOLARI NOTES BACKEND =====
@@ -5678,31 +8044,40 @@ function initializeWebSocketServer() {
         }
 
         const candidatePort = candidatePorts[index];
-        const server = new WebSocket.Server({ host: CONSTANTS.WS_HOST, port: candidatePort });
+        const httpSrv = http.createServer((req, res) => {
+            void handleSolariBridgeHttp(req, res);
+        });
+        const wsSrv = new WebSocket.Server({ server: httpSrv });
 
         const onStartupError = (err) => {
             if (err && err.code === 'EADDRINUSE') {
                 console.warn(`[Solari WSS] Port ${candidatePort} is already in use (e.g. Discord Phoenix multi-account RPC). Trying fallback port...`);
-                try { server.close(); } catch (_) { }
+                try { wsSrv.close(); } catch (_) { }
+                try { httpSrv.close(); } catch (_) { }
                 tryBindPort(index + 1);
             } else {
                 console.error(`[Solari WSS] Failed to bind port ${candidatePort}:`, err ? err.message : 'unknown error');
             }
         };
 
-        server.once('listening', () => {
-            server.removeListener('error', onStartupError);
+        httpSrv.once('listening', () => {
+            httpSrv.removeListener('error', onStartupError);
             activeWsPort = candidatePort;
-            wss = server;
-            console.log(`[Solari WSS] Listening on ws://${CONSTANTS.WS_HOST}:${activeWsPort}`);
-            attachWssHandlers(server);
+            httpBridgeServer = httpSrv;
+            wss = wsSrv;
+            console.log(`[Solari Bridge] Listening on ws://${CONSTANTS.WS_HOST}:${activeWsPort} & http://${CONSTANTS.WS_HOST}:${activeWsPort}/api/sunbird/*`);
+            attachWssHandlers(wsSrv);
 
-            server.on('error', (err) => {
+            httpSrv.on('error', (err) => {
+                console.error('[Solari HTTP Bridge] Server error:', err.message);
+            });
+            wsSrv.on('error', (err) => {
                 console.error('[Solari WSS] Server error:', err.message);
             });
         });
 
-        server.once('error', onStartupError);
+        httpSrv.once('error', onStartupError);
+        httpSrv.listen(candidatePort, CONSTANTS.WS_HOST);
     };
 
     tryBindPort(0);
@@ -6151,13 +8526,7 @@ function parseTimeToSeconds(str) {
     return 0;
 }
 
-function loadPresetActivity(preset, isManual = false) {
-    // v1.10 fix: Guard against undefined/null preset
-    if (!preset) {
-        console.warn('[Solari] loadPresetActivity called with null/undefined preset — ignoring');
-        return;
-    }
-
+function buildActivityFromPreset(preset) {
     // Resolve Client ID from Identity (Bug 19)
     let finalClientId = preset.clientId;
     if (!finalClientId && preset.identityId && identities) {
@@ -6169,7 +8538,6 @@ function loadPresetActivity(preset, isManual = false) {
         if (idName) finalClientId = idName.clientId;
     }
 
-    if (CONSTANTS.DEBUG_MODE) console.log(`[Solari] Loading preset "${preset.name}" with Client ID: ${finalClientId}`);
     // Build buttons array
     const buttons = [];
     if (preset.button1Label && preset.button1Url) {
@@ -6191,7 +8559,7 @@ function loadPresetActivity(preset, isManual = false) {
         }
     }
 
-    const activity = {
+    return {
         type: preset.type || 0,
         details: preset.details || undefined,
         detailsUrl: preset.detailsUrl || undefined,
@@ -6215,8 +8583,21 @@ function loadPresetActivity(preset, isManual = false) {
         startTimestamp: startTimestamp,
         endTimestamp: endTimestamp,
         instance: false,
-        clientId: finalClientId // Include Client ID for auto-detect switching
+        clientId: finalClientId
     };
+}
+
+function loadPresetActivity(preset, isManual = false) {
+    // v1.10 fix: Guard against undefined/null preset
+    if (!preset) {
+        console.warn('[Solari] loadPresetActivity called with null/undefined preset — ignoring');
+        return;
+    }
+
+    const activity = buildActivityFromPreset(preset);
+    const finalClientId = activity.clientId;
+
+    if (CONSTANTS.DEBUG_MODE) console.log(`[Solari] Loading preset "${preset.name}" with Client ID: ${finalClientId}`);
 
     // If Manual Mode (Tray), update state listeners
     if (isManual) {
@@ -6424,6 +8805,7 @@ function getSoundServerToken() {
 // IPC handler for sound server port
 ipcMain.removeHandler('soundboard:get-server-port');
 ipcMain.handle('soundboard:get-server-port', async () => {
+    ensureSoundSystemInitialized();
     if (!soundServer) return 6465; // default fallback
     return soundServer.port;
 });
@@ -6436,6 +8818,7 @@ ipcMain.handle('soundboard:get-server-token', async () => {
 // IPC handler for direct sound data (bypasses HTTP server)
 ipcMain.removeHandler('soundboard:get-sound-data');
 ipcMain.handle('soundboard:get-sound-data', async (event, soundId) => {
+    ensureSoundSystemInitialized();
     if (!soundBoard) {
         console.error('[SoundBoard IPC] get-sound-data: soundBoard is null');
         return null;
@@ -6491,67 +8874,94 @@ ipcMain.handle('soundboard:unregister-hotkey', (event, soundId) => {
 // soundboard:pick-file handler is defined earlier in the file (see line ~1610)
 // ===== END GLOBAL SHORTCUTS =====
 
-// Check if running as administrator and show warning if not
+// Show Administrator Mode warning ONLY when Solari is not elevated AND Discord is running elevated
 function checkAdminStatus() {
-    const { dialog } = require('electron');
-
     // Skip if user chose not to be reminded
     if (appSettings.dontRemindAdmin) {
         console.log('[Solari] Admin warning disabled by user preference');
         return;
     }
 
-    // Check if running as admin on Windows
-    if (process.platform === 'win32') {
-        exec('net session', { windowsHide: true }, (error) => {
-            if (error) {
-                // Not running as admin
-                console.log('[Solari] Not running as administrator');
+    if (process.platform !== 'win32') return;
 
-                const adminWarning = {
-                    en: {
-                        title: '⚠️ Administrator Mode',
-                        message: 'Solari is not running as Administrator',
-                        detail: 'If your Discord runs as Administrator, the Rich Presence may not work correctly.\n\nTo fix this, close Solari and run it as Administrator (right-click → Run as administrator).\n\nIf your Discord does NOT run as admin, you can ignore this message.',
-                        dontRemind: "Don't remind again"
-                    },
-                    pt: {
-                        title: '⚠️ Modo Administrador',
-                        message: 'Solari não está executando como Administrador',
-                        detail: 'Se o seu Discord executa como Administrador, o Rich Presence pode não funcionar corretamente.\n\nPara corrigir, feche o Solari e execute-o como Administrador (clique direito → Executar como administrador).\n\nSe seu Discord NÃO executa como admin, você pode ignorar esta mensagem.',
-                        dontRemind: 'Não lembrar novamente'
-                    },
-                    es: {
-                        title: '⚠️ Modo Administrador',
-                        message: 'Solari no se está ejecutando como Administrador',
-                        detail: 'Si tu Discord se ejecuta como Administrador, el Rich Presence puede no funcionar correctamente.\n\nPara corregirlo, cierra Solari y ejecútalo como Administrador (clic derecho → Ejecutar como administrador).\n\nSi tu Discord NO se ejecuta como admin, puedes ignorar este mensaje.',
-                        dontRemind: 'No volver a recordar'
-                    }
-                };
+    const psScript = [
+        "$isSelfAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+        "if ($isSelfAdmin) { Write-Output 'SELF_ADMIN'; exit 0 }",
+        "$procs = @(Get-Process -Name @('Discord','DiscordPTB','DiscordCanary','DiscordDevelopment') -ErrorAction SilentlyContinue)",
+        "if ($procs.Count -eq 0) { Write-Output 'NO_DISCORD'; exit 0 }",
+        "$accessible = $false",
+        "$deniedAlive = 0",
+        "foreach ($p in $procs) {",
+        "  $h = $null",
+        "  try { $h = $p.Handle } catch {}",
+        "  if ($null -ne $h) { $accessible = $true; break }",
+        "  if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) { $deniedAlive++ }",
+        "}",
+        "if (-not $accessible -and $deniedAlive -gt 0) { Write-Output 'DISCORD_ADMIN' } else { Write-Output 'DISCORD_NOT_ADMIN' }"
+    ].join('; ');
 
-                const lang = appSettings.language === 'pt-BR' ? 'pt' : (appSettings.language === 'es' ? 'es' : 'en');
-                const warning = adminWarning[lang];
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { windowsHide: true, timeout: 5000 }, (error, stdout) => {
+        if (error) {
+            console.log('[Solari] Admin elevation check skipped:', error.message);
+            return;
+        }
 
-                showRendererDialog({
-                    type: 'warning',
-                    title: warning.title,
-                    message: warning.message,
-                    detail: warning.detail,
-                    buttons: ['OK'],
-                    checkboxLabel: warning.dontRemind,
-                    checkboxChecked: false
-                }).then((result) => {
-                    if (result && result.checkboxChecked) {
-                        appSettings.dontRemindAdmin = true;
-                        saveData();
-                        console.log('[Solari] User chose not to be reminded about admin mode');
-                    }
-                });
-            } else {
-                console.log('[Solari] Running as administrator');
+        const status = String(stdout || '').trim();
+        if (status !== 'DISCORD_ADMIN') {
+            console.log(`[Solari] Admin warning not needed (status=${status || 'UNKNOWN'})`);
+            return;
+        }
+
+        console.log('[Solari] Discord is running as Administrator while Solari is not — showing elevation warning.');
+
+        const adminWarning = {
+            en: {
+                title: '⚠️ Administrator Mode',
+                message: 'Discord is running as Administrator',
+                detail: 'Discord was detected running as Administrator while Solari is not. Rich Presence may not work properly without matching privileges.\n\nTo fix this, close Solari and run it as Administrator (right-click → Run as administrator), or disable Administrator mode on Discord.',
+                dontRemind: "Don't remind again"
+            },
+            pt: {
+                title: '⚠️ Modo Administrador',
+                message: 'O Discord está executando como Administrador',
+                detail: 'O Discord foi detectado em modo Administrador enquanto o Solari não está. O Rich Presence pode não funcionar corretamente sem o mesmo nível de permissão.\n\nPara corrigir, feche o Solari e execute-o como Administrador (clique direito → Executar como administrador), ou desative o modo Administrador no Discord.',
+                dontRemind: 'Não lembrar novamente'
+            },
+            es: {
+                title: '⚠️ Modo Administrador',
+                message: 'Discord se está ejecutando como Administrador',
+                detail: 'Se detectó que Discord se ejecuta como Administrador mientras Solari no lo está. El Rich Presence puede no funcionar correctamente sin los mismos permisos.\n\nPara corregirlo, cierra Solari y ejecútalo como Administrador (clic derecho → Ejecutar como administrador), o desactiva el modo Administrador en Discord.',
+                dontRemind: 'No volver a recordar'
+            },
+            de: {
+                title: '⚠️ Administratormodus',
+                message: 'Discord läuft als Administrator',
+                detail: 'Discord wurde im Administratormodus erkannt, während Solari nicht als Administrator läuft. Rich Presence funktioniert möglicherweise nicht korrekt ohne gleiche Rechte.\n\nBeende Solari und starte es als Administrator (Rechtsklick → Als Administrator ausführen), oder deaktiviere den Administratormodus in Discord.',
+                dontRemind: 'Nicht mehr erinnern'
+            }
+        };
+
+        const lang = appSettings.language === 'pt-BR' ? 'pt'
+            : (appSettings.language === 'es' ? 'es'
+                : (appSettings.language === 'de' ? 'de' : 'en'));
+        const warning = adminWarning[lang];
+
+        showRendererDialog({
+            type: 'warning',
+            title: warning.title,
+            message: warning.message,
+            detail: warning.detail,
+            buttons: ['OK'],
+            checkboxLabel: warning.dontRemind,
+            checkboxChecked: false
+        }).then((result) => {
+            if (result && result.checkboxChecked) {
+                appSettings.dontRemindAdmin = true;
+                saveData();
+                console.log('[Solari] User chose not to be reminded about admin mode');
             }
         });
-    }
+    });
 }
 
 // App Ready
@@ -6601,6 +9011,8 @@ app.whenReady().then(async () => {
         set identities(v) { identities = v; },
         get prioritySettings() { return prioritySettings; },
         set prioritySettings(v) { prioritySettings = v; },
+        get multiRpcSettings() { return multiRpcSettings; },
+        set multiRpcSettings(v) { multiRpcSettings = v; },
         get setupCompleted() { return setupCompleted; },
         set setupCompleted(v) { setupCompleted = v; },
         get lastSeenVersion() { return lastSeenVersion; },
@@ -6662,18 +9074,13 @@ app.whenReady().then(async () => {
     const shouldStartHidden = appSettings.startMinimized && appSettings.startWithWindows && launchedWithHidden;
 
     if (!shouldStartHidden) {
-        // Phase 3: Check for app updates (if enabled)
+        // Phase 3: Check for app updates (if enabled; fast delta check in packaged mode)
         if (appSettings.autoCheckAppUpdates) {
             const willRestart = await checkUpdateViaSplash();
-            if (willRestart) return; // App will restart via electron-updater
+            if (willRestart) return; // App will restart via delta relaunch or electron-updater
         }
 
-        // Phase 4: Check for plugin updates (if enabled)
-        if (appSettings.autoCheckPluginUpdates) {
-            updatedPlugins = await updatePluginsViaSplash() || [];
-        }
-
-        // Phase 5: Transition to loading
+        // Phase 4: Transition directly to loading (plugin updates run in background after window shows)
         sendSplashStatus('loading', 'Starting Solari...');
     } else {
         // If we found out AFTER loading settings that we actually SHOULD be hidden,
@@ -6683,11 +9090,9 @@ app.whenReady().then(async () => {
         }
     }
 
-    // Phase 6: Initialize the app
-    createTray();
+    // Phase 5: Create main window FIRST so renderer parses index.html in parallel with RPC/WS startup
     createWindow();
-    setupPluginWatcher();
-    scanAndRegisterDynamicIPCHandlers();
+    createTray();
 
     // Register Local App Shortcut for DevTools (Moved to renderer via IPC for more reliable capture)
     ipcMain.on('toggle-devtools', () => {
@@ -6698,11 +9103,19 @@ app.whenReady().then(async () => {
 
     // Show main window when it finishes loading (and close splash)
     mainWindow.webContents.on('did-finish-load', () => {
+        if (typeof global.__SOLARI_MARK_BOOT_HEALTHY__ === 'function') {
+            global.__SOLARI_MARK_BOOT_HEALTHY__();
+        }
         if (!shouldStartHidden) {
             mainWindow.show();
         } else {
             console.log('[Solari] Window loaded but staying hidden (auto-start)');
         }
+
+        const totalMs = global.__SOLARI_PROCESS_START_MS__
+            ? Date.now() - global.__SOLARI_PROCESS_START_MS__
+            : Date.now() - _startupBegin;
+        console.log(`[Solari Perf] process->show: ${totalMs}ms (index->show: ${Date.now() - _startupBegin}ms)`);
 
         // v1.12.0 FIX: Send last known app name immediately on window load
         // This prevents the "Discord App" placeholder from appearing while RPC connects
@@ -6728,12 +9141,14 @@ app.whenReady().then(async () => {
             }
         }, 500);
 
-        // Show toast for updated plugins
-        if (updatedPlugins && updatedPlugins.length > 0) {
+        // Non-blocking background plugin updates after main window is visible
+        if (appSettings.autoCheckPluginUpdates) {
             setTimeout(() => {
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.webContents.send('plugins-updated', updatedPlugins);
-                }
+                updatePluginsViaSplash({ silentSplash: true }).then((plugins) => {
+                    if (plugins && plugins.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
+                        mainWindow.webContents.send('plugins-updated', plugins);
+                    }
+                }).catch(() => { });
             }, 2500);
         }
     });
@@ -6766,57 +9181,27 @@ app.whenReady().then(async () => {
         req.setTimeout(5000, () => { req.destroy(); });
     }
 
-    // Initialize SoundBoard immediately to prevent race conditions with Renderer
-    try {
-        console.log('[Solari] Initializing SoundSystem...');
-        if (!SoundBoard) SoundBoard = require('./soundboard');
-        if (!SoundServer) SoundServer = require('./soundServer');
-
-        soundBoard = new SoundBoard();
-
-        // First, scan for sound files on disk
-        soundBoard.loadSounds();
-
-        // Then, apply saved metadata (shortcuts, favorites, volume) to scanned sounds
-        try {
-            if (global.pendingSoundBoardData) {
-                soundBoard.fromJSON(global.pendingSoundBoardData);
-                console.log('[Solari] Applied saved soundboard metadata from pending.');
-            } else if (fs.existsSync(DATA_PATH)) {
-                const savedData = JSON.parse(fs.readFileSync(DATA_PATH));
-                if (savedData.soundBoardData) {
-                    soundBoard.fromJSON(savedData.soundBoardData);
-                    console.log('[Solari] Applied saved soundboard metadata from file.');
-                }
-            }
-        } catch (e) {
-            console.error('[Solari] Error loading saved soundboard data:', e);
-        }
-
-        soundServer = new SoundServer(soundBoard, null, soundboardToken);
-        soundServer.start().then(port => {
-            console.log(`[Solari] SoundServer started on port ${port}`);
-            // Register global shortcuts after everything is ready
-            soundBoard.initializeShortcuts((soundId) => handleShortcutPlay(soundId));
-        }).catch(err => {
-            console.error('[Solari] Failed to start SoundServer:', err);
-        });
-    } catch (e) {
-        console.error('[Solari] CRITICAL: Failed to initialize SoundBoard:', e);
-    }
-
-    // Check if running as admin and show warning if not
-    checkAdminStatus();
-
-    // Load initial locale
+    // Load initial locale and extension stats immediately
     loadLocale(appSettings.language);
-
-
-    // Start system-wide AFK detection
-    startSystemAFKCheck();
-
-    // Start tracking stats for browser extension
     startExtensionStatsTracking();
+
+    // Defer non-critical disk/watcher/express/shell work off the cold-boot critical path
+    setTimeout(() => {
+        setupPluginWatcher();
+        scanAndRegisterDynamicIPCHandlers();
+    }, 400);
+
+    setTimeout(() => {
+        ensureSoundSystemInitialized();
+    }, 1000);
+
+    setTimeout(() => {
+        startSystemAFKCheck();
+    }, 1500);
+
+    setTimeout(() => {
+        checkAdminStatus();
+    }, 3500);
 
     // Start auto-detection if enabled (with delay to ensure RPC is ready)
     if (autoDetectEnabled) {
@@ -6849,12 +9234,17 @@ app.on('window-all-closed', () => {
                 rpcClient.destroy().catch(() => {});
             } catch (e) { /* ignore */ }
         }
+        multiRpcPool.clearAll();
         // v1.10: Graceful WebSocket shutdown with proper close code
         if (wss) {
             wss.clients.forEach(client => {
                 try { client.close(1000, 'Solari shutting down'); } catch (e) { /* ignore */ }
             });
             wss.close();
+        }
+        if (httpBridgeServer) {
+            try { httpBridgeServer.close(); } catch (e) { /* ignore */ }
+            httpBridgeServer = null;
         }
         if (tray) tray.destroy();
         // v1.10: Clean up all intervals
@@ -6873,6 +9263,7 @@ app.on('window-all-closed', () => {
 // Also stop tracking on before-quit (catches more exit scenarios)
 app.on('will-quit', () => {
     stopTracking();
+    multiRpcPool.clearAll();
     if (extensionStatsInterval) clearInterval(extensionStatsInterval);
     if (rpcHealthCheckInterval) clearInterval(rpcHealthCheckInterval);
     if (profileCardUpdateTimer) clearTimeout(profileCardUpdateTimer);

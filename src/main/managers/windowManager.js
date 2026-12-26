@@ -143,6 +143,16 @@ function createMainWindow({ onClose } = {}) {
  * @returns {BrowserWindow}
  */
 function createSplashWindow() {
+    if (global.__SOLARI_EARLY_SPLASH_WINDOW__ && !global.__SOLARI_EARLY_SPLASH_WINDOW__.isDestroyed()) {
+        splashWindow = global.__SOLARI_EARLY_SPLASH_WINDOW__;
+        global.__SOLARI_EARLY_SPLASH_WINDOW__ = null;
+        splashWindow.on('closed', () => { splashWindow = null; });
+        if (!splashWindow.isVisible()) {
+            splashWindow.show();
+        }
+        return splashWindow;
+    }
+
     splashWindow = new BrowserWindow({
         width: 300,
         height: 400,
@@ -152,14 +162,20 @@ function createSplashWindow() {
         alwaysOnTop: true,
         skipTaskbar: false,
         center: true,
+        show: false,
         icon: ICON_PATH,
-        backgroundColor: '#0f0c29',
+        backgroundColor: '#0c0c0e',
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false
         }
     });
 
+    splashWindow.once('ready-to-show', () => {
+        if (splashWindow && !splashWindow.isDestroyed()) {
+            splashWindow.show();
+        }
+    });
     splashWindow.loadFile(path.join(__dirname, '../../renderer/splash.html'));
     splashWindow.on('closed', () => { splashWindow = null; });
     return splashWindow;

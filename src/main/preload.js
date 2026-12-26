@@ -31,7 +31,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'window-maximize',
             'window-close',
             'dialog-response',
-            'profile-card-connect'
+            'profile-card-connect',
+            'control-extension',
+            'reset-extension-stats',
+            'update-priority-order',
+            'reset-priority-order',
+            'update-multi-rpc-settings',
+            'toggle-pinned-preset',
+            'get-rpc-orchestrator-state'
         ];
         if (validChannels.includes(channel)) {
             ipcRenderer.send(channel, ...args);
@@ -76,7 +83,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'theme-loaded',
             'spotify-track-updated',
             'bd-runtime-status',
-            'bd-plugins-update'
+            'bd-plugins-update',
+            'loader-environment-update',
+            'open-notes-panel',
+            'extension-status-update',
+            'extension-connected-event',
+            'extension-disconnected-event',
+            'extension-stats-reset',
+            'rpc-orchestrator-state'
         ];
         if (validChannels.includes(channel)) {
             // Use a specific wrapper to allow removal if needed
@@ -144,6 +158,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'bd:check-update',
             'bd:toggle-plugin',
             'bd:get-plugins',
+            'loader:get-environment',
+            'sunbird:get-status',
+            'sunbird:check-update',
+            'sunbird:install',
+            'sunbird:uninstall',
+            'sunbird:open-folder',
+            'sunbird:launch',
+            'sunbird:open-pilot-folder',
+            'sunbird:copy-pilot-path',
+            'sunbird:open-plugin-folder',
+            'sunbird:copy-plugin-path',
+            'sunbird:install-plugin',
+            'sunbird:uninstall-plugin',
+            'sunbird:open-sunbird-plugins-folder',
             'plugin:check-bd',
             'plugin:install-bd',
             'plugin:uninstall-bd',

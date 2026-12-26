@@ -1,13 +1,14 @@
 {
   "name": "solari",
   "productName": "Solari",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Solari - Advanced Discord Rich Presence",
-  "main": "src/main/index.js",
+  "main": "src/main/bootstrap.js",
   "scripts": {
     "dev": "electron .",
     "build": "electron-builder --win nsis",
-    "build:clean": "rmdir /s /q \"Solari - Programa\" 2>nul & npm run build"
+    "build:clean": "rmdir /s /q \"Solari - Programa\" 2>nul & npm run build",
+    "build:delta": "node scripts/buildDeltaRelease.js"
   },
   "keywords": [
     "electron",
@@ -17,12 +18,12 @@
   "author": "TheDroid",
   "license": "GPL-2.0",
   "devDependencies": {
-    "electron": "^42.5.1",
-    "electron-builder": "^26.15.3"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
   },
   "dependencies": {
     "discord-rpc": "^4.0.1",
-    "electron-updater": "^6.8.9",
+    "electron-updater": "^6.8.11",
     "express": "^4.21.2",
     "uuid": "^11.1.1",
     "wavesurfer.js": "^7.12.1",
@@ -84,7 +85,9 @@
         "nsis"
       ],
       "icon": "SolariPhotoTransparente.ico",
-      "publisherName": "TheDroid",
+      "signtoolOptions": {
+        "publisherName": "TheDroid"
+      },
       "verifyUpdateCodeSignature": false
     },
     "nsis": {

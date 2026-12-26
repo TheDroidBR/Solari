@@ -67,6 +67,7 @@ function setupSubTabNavigation() {
     const tabButtons = document.querySelectorAll('.rpc-sub-tab-btn');
     const customContent = document.getElementById('rpc-custom-presence-content');
     const publicContent = document.getElementById('rpc-public-presets-content');
+    const multiPriorityContent = document.getElementById('rpc-multi-priority-content');
 
     if (!tabButtons.length || !customContent || !publicContent) return;
 
@@ -81,12 +82,19 @@ function setupSubTabNavigation() {
             if (targetTab === 'rpc-custom-presence') {
                 customContent.style.display = 'block';
                 publicContent.style.display = 'none';
+                if (multiPriorityContent) multiPriorityContent.style.display = 'none';
             } else if (targetTab === 'rpc-public-presets') {
                 customContent.style.display = 'none';
                 publicContent.style.display = 'block';
-                
-                // Trigger hybrid load strategy
+                if (multiPriorityContent) multiPriorityContent.style.display = 'none';
                 loadCatalogCatalogHybrid();
+            } else if (targetTab === 'rpc-multi-priority') {
+                customContent.style.display = 'none';
+                publicContent.style.display = 'none';
+                if (multiPriorityContent) multiPriorityContent.style.display = 'block';
+                if (window.RpcOrchestratorUI && typeof window.RpcOrchestratorUI.queryState === 'function') {
+                    window.RpcOrchestratorUI.queryState();
+                }
             }
         });
     });
@@ -690,6 +698,7 @@ async function handleSaveLocalPreset(preset) {
  */
 function fillFormFields(preset, identityId) {
     window.currentLoadedPresetName = preset.name;
+    window.currentLoadedPresetIndex = -1;
     const selectActivity = document.getElementById('activityType');
     const inputDetails = document.getElementById('details');
     const inputDetailsUrl = document.getElementById('detailsUrl');
@@ -731,6 +740,10 @@ function fillFormFields(preset, identityId) {
     if (inputBtn1Url) inputBtn1Url.value = preset.button1Url || '';
     if (inputBtn2Label) inputBtn2Label.value = preset.button2Label || '';
     if (inputBtn2Url) inputBtn2Url.value = preset.button2Url || '';
+
+    if (typeof window.syncPresetEditingUI === 'function') {
+        window.syncPresetEditingUI();
+    }
 }
 
 function setupCatalogSearch() {

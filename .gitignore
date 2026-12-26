@@ -2,6 +2,7 @@ node_modules/
 dist/
 Solari - Programa/
 electron-cache/
+release-snapshots/
 *.log
 build_*.txt
 build_*.log
