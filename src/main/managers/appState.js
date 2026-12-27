@@ -44,9 +44,9 @@ const state = {
 
     // --- Settings ---
     appSettings: {
-        startWithWindows: false,
-        startMinimized: false,
-        closeToTray: false,
+        startWithWindows: true,
+        startMinimized: true,
+        closeToTray: true,
         language: 'en',
         dontRemindAdmin: false,
         theme: 'default',
@@ -54,7 +54,14 @@ const state = {
         autoCheckPluginUpdates: true,
         showEcoMode: true,
         bdAutoRepair: true,
-        advancedTelemetry: true
+        advancedTelemetry: true,
+        trayPromptShown: false,
+        firstRunAt: 0,
+        starModalDismissed: false,
+        starModalRemindAt: 0,
+        showUnverifiedPresets: false,
+        authorToken: '',
+        authorProfile: null
     },
 
     // --- Priority / Presence ---

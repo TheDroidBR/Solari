@@ -47,28 +47,30 @@ jobs:
           "min_host=$minHost" >> $env:GITHUB_OUTPUT
           Write-Host "Building Solari $tag (version=$version, minHostVersion=$minHost)"
 
-      - name: Fetch previous release delta snapshot (if available)
+      - name: Fetch previous release delta snapshots (if available)
         shell: pwsh
         run: |
-          $prevTag = "v2.1.0"
-          if ($prevTag -eq "${{ steps.ver.outputs.tag }}") { exit 0 }
-          try {
-            $url = "https://github.com/${{ github.repository }}/releases/download/$prevTag/delta-manifest.json"
-            $manifest = Invoke-RestMethod -Uri $url -TimeoutSec 15
-            if ($manifest -and $manifest.version -and $manifest.filesSha256) {
-              $snapDir = "release-snapshots/$($manifest.version)"
-              New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
-              $snap = @{
-                version = $manifest.version
-                createdAt = $manifest.releaseDate
-                fileCount = ($manifest.filesSha256.PSObject.Properties | Measure-Object).Count
-                filesSha256 = $manifest.filesSha256
-              } | ConvertTo-Json -Depth 10
-              Set-Content -Path "$snapDir/snapshot.json" -Value $snap -Encoding UTF8
-              Write-Host "Loaded snapshot for $($manifest.version)"
+          $prevTags = @("v2.1.0", "v2.1.1")
+          foreach ($prevTag in $prevTags) {
+            if ($prevTag -eq "${{ steps.ver.outputs.tag }}") { continue }
+            try {
+              $url = "https://github.com/${{ github.repository }}/releases/download/$prevTag/delta-manifest.json"
+              $manifest = Invoke-RestMethod -Uri $url -TimeoutSec 15
+              if ($manifest -and $manifest.version -and $manifest.filesSha256) {
+                $snapDir = "release-snapshots/$($manifest.version)"
+                New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
+                $snap = @{
+                  version = $manifest.version
+                  createdAt = $manifest.releaseDate
+                  fileCount = ($manifest.filesSha256.PSObject.Properties | Measure-Object).Count
+                  filesSha256 = $manifest.filesSha256
+                } | ConvertTo-Json -Depth 10
+                Set-Content -Path "$snapDir/snapshot.json" -Value $snap -Encoding UTF8
+                Write-Host "Loaded snapshot for $($manifest.version)"
+              }
+            } catch {
+              Write-Host "No delta snapshot loaded for ${prevTag}: $($_.Exception.Message)"
             }
-          } catch {
-            Write-Host "No previous delta snapshot loaded: $($_.Exception.Message)"
           }
 
       - name: Build Windows NSIS installer

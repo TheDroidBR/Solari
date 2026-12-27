@@ -2041,7 +2041,9 @@
                   <div style="display: flex; justify-content: space-between; align-items: center;">
                     <h2 style="display: flex; align-items: center; gap: 8px;"><span>Presets</span><span
                         class="field-info" data-i18n-title="presets.infoTooltip" title="About Presets">ⓘ</span></h2>
-                    <div style="display: flex; gap: 5px;">
+                    <div style="display: flex; gap: 5px; flex-wrap: wrap;">
+                      <button id="importSharedCodeBtn" class="btn btn-small btn-secondary" title="Importar preset por código ou link"
+                        data-i18n="presetShare.importCodeBtn">🔗 Código</button>
                       <button id="exportPresetsBtn" class="btn btn-small btn-secondary" title="Exportar Presets"
                         data-i18n="presets.export">📤 Exportar</button>
                       <button id="importPresetsBtn" class="btn btn-small btn-secondary" title="Importar Presets"
@@ -2114,23 +2116,80 @@
 
           <!-- Conteúdo: Presets Públicos -->
           <div id="rpc-public-presets-content" class="rpc-sub-tab-content" style="display: none;">
-            <p class="hint" data-i18n="publicPresets.subtitle"
-              style="margin-top: 5px; margin-bottom: 20px; font-size: 0.9rem; line-height: 1.4; opacity: 0.85;">
+            <p class="pp-subtitle" data-i18n="publicPresets.subtitle">
               Encontre presets completos pré-configurados e Client IDs prontos para uso no seu Rich Presence.
             </p>
-            <div class="public-presets-header"
-              style="margin-bottom: 20px; display: flex; gap: 10px; align-items: center;">
-              <input type="text" id="public-presets-search" class="form-control-premium"
-                placeholder="🔍 Buscar presets públicos..." data-i18n-placeholder="publicPresets.searchPlaceholder"
-                style="flex: 1; padding: 12px; font-size: 1rem;">
-              <select id="public-presets-filter" class="form-control-premium"
-                style="width: auto; min-width: 160px; padding: 12px; font-size: 1rem; cursor: pointer; background-color: var(--bg-hover); color: var(--text); border: 1px solid var(--border-default);">
-                <option value="all" data-i18n="publicPresets.filterAll">Todos</option>
-                <option value="playing" data-i18n="publicPresets.filterPlaying">Jogando</option>
-                <option value="watching" data-i18n="publicPresets.filterWatching">Assistindo</option>
-                <option value="listening" data-i18n="publicPresets.filterListening">Ouvindo</option>
-                <option value="competing" data-i18n="publicPresets.filterCompeting">Competindo</option>
-              </select>
+            <div class="pp-toolbar">
+              <div class="pp-search-row">
+                <div class="pp-search-wrap">
+                  <svg class="pp-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                  </svg>
+                  <input type="text" id="public-presets-search" class="pp-search-input"
+                    placeholder="Buscar presets públicos..." data-i18n-placeholder="publicPresets.searchPlaceholder">
+                </div>
+                <button type="button" id="submitPublicPresetBtn" class="pp-cta-btn"
+                  data-i18n="presetShare.submitCatalogBtn">✨ Enviar Preset</button>
+              </div>
+
+              <div class="pp-filters-row">
+                <div class="pp-category-pills" role="tablist" aria-label="Categorias">
+                  <button type="button" class="pp-cat-pill active" data-cat-value="all" data-i18n="publicPresets.filterAll">Todos</button>
+                  <button type="button" class="pp-cat-pill" data-cat-value="playing" data-i18n="publicPresets.filterPlaying">Jogando</button>
+                  <button type="button" class="pp-cat-pill" data-cat-value="watching" data-i18n="publicPresets.filterWatching">Assistindo</button>
+                  <button type="button" class="pp-cat-pill" data-cat-value="listening" data-i18n="publicPresets.filterListening">Ouvindo</button>
+                  <button type="button" class="pp-cat-pill" data-cat-value="competing" data-i18n="publicPresets.filterCompeting">Competindo</button>
+                </div>
+                <select id="public-presets-filter" class="pp-sr-select" aria-hidden="true" tabindex="-1">
+                  <option value="all" data-i18n="publicPresets.filterAll">Todos</option>
+                  <option value="playing" data-i18n="publicPresets.filterPlaying">Jogando</option>
+                  <option value="watching" data-i18n="publicPresets.filterWatching">Assistindo</option>
+                  <option value="listening" data-i18n="publicPresets.filterListening">Ouvindo</option>
+                  <option value="competing" data-i18n="publicPresets.filterCompeting">Competindo</option>
+                </select>
+
+                <div class="pp-selects-group">
+                  <div class="pp-select-wrap">
+                    <select id="public-presets-source" class="pp-select public-preset-select" aria-label="Origem">
+                      <option value="all" data-i18n="publicPresets.sourceAll">Origem: Todas</option>
+                      <option value="official" data-i18n="publicPresets.sourceOfficial">✓ Oficiais</option>
+                      <option value="unverified" data-i18n="publicPresets.sourceUnverified">⚠ Não homologados</option>
+                    </select>
+                  </div>
+                  <div class="pp-select-wrap">
+                    <select id="public-presets-sort" class="pp-select public-preset-select" aria-label="Ordenar">
+                      <option value="trending" data-i18n="publicPresets.sortTrending">🔥 Em alta</option>
+                      <option value="recent" data-i18n="publicPresets.sortRecent">🕒 Recentes</option>
+                      <option value="name" data-i18n="publicPresets.sortName">🔤 A–Z</option>
+                    </select>
+                  </div>
+                  <div class="pp-select-wrap">
+                    <select id="public-presets-clientid-filter" class="pp-select public-preset-select" aria-label="Client ID">
+                      <option value="all" data-i18n="publicPresets.clientIdFilterAll">Client ID: Todos</option>
+                      <option value="with" data-i18n="publicPresets.clientIdFilterWith">🆔 Com Client ID</option>
+                      <option value="without" data-i18n="publicPresets.clientIdFilterWithout">🌐 Sem Client ID</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="public-presets-optin-bar">
+              <label class="public-presets-toggle-label" for="toggleUnverifiedPresets">
+                <input type="checkbox" id="toggleUnverifiedPresets">
+                <span class="public-presets-toggle-track"><span class="public-presets-toggle-thumb"></span></span>
+                <span class="public-presets-toggle-text" data-i18n="publicPresets.showUnverifiedToggle">Mostrar presets não homologados pela comunidade</span>
+              </label>
+              <span class="public-presets-optin-note">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+                <span data-i18n="publicPresets.showUnverifiedHint">Ocultos por padrão para sua segurança</span>
+              </span>
+            </div>
+            <div id="unverifiedActiveBanner" class="public-presets-warning-banner" style="display: none;">
+              <span>⚠️</span>
+              <span data-i18n="publicPresets.unverifiedBanner">Presets não homologados estão visíveis. Eles não foram revisados pela equipe Solari — tenha cuidado com links externos.</span>
             </div>
             <div id="public-presets-loading" class="public-presets-loading-state"
               style="text-align: center; padding: 40px; font-size: 1.2em; color: var(--text-muted);">
@@ -2795,542 +2854,367 @@
     </div>
   </div>
 
-  <!-- Quick Setup Wizard -->
-  <div id="setupWizard" class="wizard-overlay" style="display: none;">
-    <div class="wizard-containerglass">
+  <!-- Quick Preset Share Result Modal -->
+  <div id="sharePresetModal" class="modal-overlay">
+    <div class="modal-content" style="max-width: 440px; text-align: left;">
+      <h3 style="margin-bottom: 8px; display: flex; align-items: center; gap: 8px;">
+        <span>🔗</span> <span data-i18n="presetShare.shareTitle">Compartilhar Preset</span>
+      </h3>
+      <p id="sharePresetDesc" style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 16px; line-height: 1.45;" data-i18n="presetShare.shareDesc">
+        Compartilhe este código ou link com seus amigos. Eles podem importar direto no Solari!
+      </p>
+      <div style="background: rgba(255,255,255,0.04); border: 1px dashed rgba(255,138,91,0.5); border-radius: 12px; padding: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px;">
+        <code id="sharePresetCodeText" style="font-size: 1.45rem; font-weight: 800; letter-spacing: 3px; color: #fff;">------</code>
+        <button type="button" id="copyShareCodeBtn" class="btn btn-small btn-primary" data-i18n="presetShare.copyCodeBtn">Copiar Código</button>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 10px;">
+        <input type="text" id="sharePresetUrlInput" class="form-control-premium" readonly style="flex: 1; font-size: 0.85rem;">
+        <button type="button" id="copyShareUrlBtn" class="btn btn-small btn-secondary" data-i18n="presetShare.copyLinkBtn">Copiar Link</button>
+      </div>
+      <p id="sharePresetQuotaText" style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 10px;"></p>
+      <div id="sharePresetClientIdInfo" class="clientid-safe-note" style="margin-bottom: 10px;"></div>
+      <div id="sharePresetAuthorBadge" style="display: none; font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px; align-items: center; gap: 6px;"></div>
+      <div style="display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" id="closeSharePresetBtn" class="btn btn-secondary" data-i18n="modal.close">Fechar</button>
+      </div>
+    </div>
+  </div>
 
-      <!-- Wizard Stepper -->
-      <div id="wizardStepper" class="wizard-stepper">
-        <div class="stepper-track">
-          <div id="stepperProgress" class="stepper-progress"></div>
+  <!-- Import Shared Preset by Code Modal -->
+  <div id="importCodeModal" class="modal-overlay">
+    <div class="modal-content" style="max-width: 420px; text-align: left;">
+      <h3 style="margin-bottom: 8px; display: flex; align-items: center; gap: 8px;">
+        <span>📥</span> <span data-i18n="presetShare.importTitle">Importar por Código ou Link</span>
+      </h3>
+      <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 14px; line-height: 1.45;" data-i18n="presetShare.importDesc">
+        Cole o código de 6 caracteres ou o link compartilhado do Solari RPC:
+      </p>
+      <input type="text" id="importSharedCodeInput" class="form-control-premium" placeholder="Ex: AB12CD" style="width: 100%; margin-bottom: 16px; text-transform: uppercase; letter-spacing: 1px;">
+      <div style="display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" id="cancelImportCodeBtn" class="btn btn-secondary" data-i18n="modal.cancel">Cancelar</button>
+        <button type="button" id="confirmImportCodeBtn" class="btn btn-primary" data-i18n="presetShare.importConfirmBtn">Importar Preset</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Submit Preset to Community Catalog Modal -->
+  <div id="submitCatalogPresetModal" class="modal-overlay">
+    <div class="modal-content" style="max-width: 460px; text-align: left;">
+      <h3 style="margin-bottom: 8px; display: flex; align-items: center; gap: 8px;">
+        <span>✨</span> <span data-i18n="presetShare.catalogModalTitle">Enviar Preset para a Comunidade</span>
+      </h3>
+      <p style="color: var(--text-muted); font-size: 0.86rem; margin-bottom: 14px; line-height: 1.45;" data-i18n="presetShare.catalogModalDesc">
+        Seu preset entra imediatamente na seção "Não homologados" e vai para análise para se tornar Oficial (máx. 3/dia). Apenas links HTTPS seguros são permitidos.
+      </p>
+
+      <!-- Verified Author Identity Card -->
+      <div id="catalogAuthorVerifiedBox" class="catalog-author-card verified" style="display: none;">
+        <div class="catalog-author-header-row">
+          <div>
+            <span class="catalog-author-label" data-i18n="presetShare.verifiedIdentityLabel">Identidade verificada (apenas nome de exibição)</span>
+            <div class="catalog-author-name-row">
+              <strong id="catalogAuthorVerifiedName">—</strong>
+              <span id="catalogAuthorVerifiedBadge"></span>
+            </div>
+          </div>
+          <div class="catalog-author-actions">
+            <button type="button" id="catalogAuthorRenameToggleBtn" class="btn btn-small btn-secondary" data-i18n="presetShare.renameIdentityBtn">Alterar nome</button>
+            <button type="button" id="catalogAuthorUnlinkBtn" class="btn btn-small btn-secondary" data-i18n="presetShare.unlinkIdentityBtn">Desconectar</button>
+          </div>
         </div>
-        <div class="stepper-steps">
-          <div class="step-badge active" data-step="1" title="Language">🌐</div>
-          <div class="step-badge" data-step="2" title="Theme">🎨</div>
-          <div class="step-badge" data-step="3" title="Concept">📖</div>
-          <div class="step-badge" data-step="4" title="System">⚙️</div>
-          <div class="step-badge" data-step="5" title="Identity">🆔</div>
-          <div class="step-badge" data-step="6" title="Features">⚡</div>
-          <div class="step-badge" data-step="7" title="Extension">🧩</div>
-          <div class="step-badge" data-step="8" title="Ready">🚀</div>
+        <div id="catalogAuthorRenameBox" class="catalog-author-rename-box" style="display: none;">
+          <div id="catalogAuthorRenameAlert" class="catalog-author-warning" style="display: none;"></div>
+          <div class="catalog-author-rename-row">
+            <input type="text" id="catalogAuthorRenameInput" class="form-control-premium" maxlength="32" placeholder="Novo nome de exibição (sem @)" data-i18n-placeholder="presetShare.renamePlaceholder">
+            <button type="button" id="catalogAuthorRenameSaveBtn" class="btn btn-small btn-primary" data-i18n="presetShare.renameSaveBtn">Salvar nome</button>
+          </div>
+          <div id="catalogAuthorRenameError" class="catalog-author-rename-error" style="display: none;"></div>
         </div>
       </div>
 
-      <!-- Slide 1: Welcome + Language Grid -->
-      <div class="wizard-slide active" data-slide="1">
-        <div class="wizard-content-centered">
-          <img src="../../SolariPhotoTransparente.png" alt="Solari Logo" class="wizard-logo-large-img">
-          <h1 data-i18n="wizard.welcome">Welcome to Solari</h1>
-          <p class="wizard-subtitle" data-i18n="wizard.subtitle">Your ultimate Discord Rich Presence companion.</p>
+      <div id="catalogAuthorUnverifiedBox" class="catalog-author-card" style="display: block;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px;">
+          <span style="font-size: 0.82rem; font-weight: 600;" data-i18n="presetShare.verifyIdentityTitle">Selo verificado no preset</span>
+          <button type="button" id="catalogVerifyDiscordBtn" class="btn btn-small btn-primary" data-i18n="presetShare.verifyDiscordBtn">Verificar com Discord</button>
+        </div>
+        <p id="catalogVerifyStatusText" style="font-size: 0.78rem; color: var(--text-muted); margin: 0 0 8px 0; line-height: 1.35;" data-i18n="presetShare.verifyIdentityHint">
+          Opcional. Nunca exibimos seu @usuário — apenas seu nome de exibição vinculado de forma única à sua conta.
+        </p>
+        <label for="catalogSubmitAuthor" style="display:block; font-size:0.8rem; font-weight:600; margin-bottom:4px;" data-i18n="presetShare.catalogAuthorLabel">Nome de exibição (sem @usuário)</label>
+        <input type="text" id="catalogSubmitAuthor" class="form-control-premium" maxlength="32" placeholder="Ex: MeuApelido" style="width:100%;">
+      </div>
 
-          <div class="wizard-language-select">
-            <p data-i18n="wizard.selectLanguage">Select your language</p>
-            <div class="lang-grid">
-              <div class="lang-card" data-lang="en">
-                <span class="flag">🇺🇸</span><span>English</span>
-              </div>
-              <div class="lang-card" data-lang="pt-BR">
-                <span class="flag">🇧🇷</span><span>Português</span>
-              </div>
-              <div class="lang-card" data-lang="es">
-                <span class="flag">🇪🇸</span><span>Español</span>
-              </div>
-              <div class="lang-card" data-lang="fr">
-                <span class="flag">🇫🇷</span><span>Français</span>
-              </div>
-              <div class="lang-card" data-lang="de">
-                <span class="flag">🇩🇪</span><span>Deutsch</span>
-              </div>
-              <div class="lang-card" data-lang="it">
-                <span class="flag">🇮🇹</span><span>Italiano</span>
-              </div>
-              <div class="lang-card" data-lang="ru">
-                <span class="flag">🇷🇺</span><span>Русский</span>
-              </div>
-              <div class="lang-card" data-lang="tr">
-                <span class="flag">🇹🇷</span><span>Türkçe</span>
-              </div>
-              <div class="lang-card" data-lang="hi">
-                <span class="flag">🇮🇳</span><span>हिन्दी</span>
-              </div>
-              <div class="lang-card" data-lang="zh-CN">
-                <span class="flag">🇨🇳</span><span>简体中文</span>
-              </div>
-              <div class="lang-card" data-lang="zh-HK">
-                <span class="flag">🇭🇰</span><span>粵語</span>
-              </div>
-              <div class="lang-card" data-lang="ja">
-                <span class="flag">🇯🇵</span><span>日本語</span>
-              </div>
-              <div class="lang-card" data-lang="ko">
-                <span class="flag">🇰🇷</span><span>한국어</span>
-              </div>
-              <div class="lang-card" data-lang="id">
-                <span class="flag">🇮🇩</span><span>Indonesia</span>
-              </div>
-              <div class="lang-card" data-lang="bn">
-                <span class="flag">🇧🇩</span><span>বাংলা</span>
-              </div>
-              <div class="lang-card" data-lang="ur">
-                <span class="flag">🇵🇰</span><span>اردو</span>
-              </div>
-              <div class="lang-card" data-lang="mr">
-                <span class="flag">🇮🇳</span><span>मराठी</span>
-              </div>
-              <div class="lang-card" data-lang="te">
-                <span class="flag">🇮🇳</span><span>తెలుగు</span>
-              </div>
-              <div class="lang-card" data-lang="ta">
-                <span class="flag">🇮🇳</span><span>தமிழ்</span>
-              </div>
-              <div class="lang-card" data-lang="pcm">
-                <span class="flag">🇳🇬</span><span>Naijá</span>
-              </div>
-            </div>
+      <label for="catalogSubmitSelect" style="display:block; font-size:0.82rem; font-weight:600; margin: 12px 0 5px 0;" data-i18n="presetShare.catalogSelectLabel">Preset salvo</label>
+      <select id="catalogSubmitSelect" class="form-control-premium" style="width:100%; margin-bottom:10px;"></select>
+      <div class="clientid-share-box">
+        <label class="clientid-checkbox-row" for="catalogIncludeClientId">
+          <input type="checkbox" id="catalogIncludeClientId" checked>
+          <span data-i18n="presetShare.includeClientIdLabel">Incluir o Client ID deste preset (opcional, recomendado)</span>
+        </label>
+        <div id="catalogClientIdPreview" class="clientid-preview-line"></div>
+        <p class="clientid-safe-note" data-i18n="presetShare.clientIdSafeNote">
+          ✅ Não há problema nenhum em compartilhar o Client ID de um app criado no Discord Developer Portal — ele é um identificador público (não é token nem senha).
+        </p>
+      </div>
+      <label for="catalogSubmitNote" style="display:block; font-size:0.82rem; font-weight:600; margin: 12px 0 5px 0;" data-i18n="presetShare.catalogNoteLabel">Observação (opcional)</label>
+      <textarea id="catalogSubmitNote" class="form-control-premium" maxlength="300" rows="2" placeholder="Ex: Preset limpo para Valorant..." style="width:100%; margin-bottom:16px; resize:vertical;"></textarea>
+      <div style="display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" id="cancelCatalogSubmitBtn" class="btn btn-secondary" data-i18n="modal.cancel">Cancelar</button>
+        <button type="button" id="confirmCatalogSubmitBtn" class="btn btn-primary" data-i18n="presetShare.catalogSendBtn">Publicar Preset</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Written Safety Warning Modal for Unverified Community Presets -->
+  <div id="unverifiedWarningModal" class="modal-overlay">
+    <div class="modal-content" style="max-width: 460px; text-align: left; border-color: rgba(245, 158, 11, 0.45) !important;">
+      <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
+        <span style="font-size: 1.8rem; line-height: 1;">⚠️</span>
+        <h3 style="margin: 0; color: #fbbf24;" data-i18n="publicPresets.warningTitle">Aviso sobre Presets Não Homologados</h3>
+      </div>
+      <p style="color: var(--text); font-size: 0.9rem; line-height: 1.5; margin-bottom: 12px;" data-i18n="publicPresets.warningDesc">
+        Esses presets foram publicados livremente pela comunidade e ainda NÃO foram revisados ou aprovados pela equipe do Solari.
+      </p>
+      <ul style="color: var(--text-muted); font-size: 0.85rem; line-height: 1.55; margin: 0 0 14px 18px; padding: 0;">
+        <li data-i18n="publicPresets.warningPoint1">Podem conter textos, imagens ou links inadequados ou ofensivos.</li>
+        <li data-i18n="publicPresets.warningPoint2">Os presets são apenas texto (sem executáveis), mas nunca digite senhas em links externos.</li>
+        <li data-i18n="publicPresets.warningPoint3">Use o botão 🚩 Denunciar se encontrar conteúdo suspeito ou abusivo.</li>
+      </ul>
+      <label style="display: flex; align-items: center; gap: 8px; font-size: 0.86rem; cursor: pointer; margin-bottom: 18px; padding: 10px 12px; border-radius: 10px; background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.25);">
+        <input type="checkbox" id="unverifiedWarningAck" style="width: 16px; height: 16px; accent-color: #f59e0b; cursor: pointer;">
+        <span data-i18n="publicPresets.warningAck">Li e entendi os riscos dos presets não homologados.</span>
+      </label>
+      <div style="display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" id="cancelUnverifiedWarningBtn" class="btn btn-secondary" data-i18n="modal.cancel">Cancelar</button>
+        <button type="button" id="confirmUnverifiedWarningBtn" class="btn btn-primary" disabled style="background: linear-gradient(135deg, #f59e0b, #d97706) !important; color: #0b0c12 !important;" data-i18n="publicPresets.warningConfirm">Ativar mesmo assim</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GitHub Star Modal (shown once after 3 days of use) -->
+  <div id="githubStarModal" class="modal-overlay">
+    <div class="modal-content" style="max-width: 440px; text-align: center;">
+      <div style="font-size: 2.6rem; margin-bottom: 8px;">⭐</div>
+      <h3 style="margin-bottom: 10px; font-family: 'Space Grotesk', sans-serif;" data-i18n="githubStarModal.title">Curtindo o Solari?</h3>
+      <p style="color: var(--text-muted); font-size: 0.92rem; line-height: 1.55; margin-bottom: 20px;" data-i18n="githubStarModal.desc">
+        O Solari é 100% gratuito e open-source. Uma estrela no GitHub ajuda mais pessoas a descobrirem o projeto e mantém as atualizações vivas!
+      </p>
+      <div style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px;">
+        <button type="button" id="githubStarNowBtn" class="btn btn-primary" style="width: 100%; padding: 11px;" data-i18n="githubStarModal.starBtn">⭐ Dar estrela no GitHub</button>
+        <button type="button" id="githubStarDiscordBtn" class="btn btn-secondary" style="width: 100%; padding: 10px;" data-i18n="githubStarModal.discordBtn">💬 Entrar na comunidade Discord</button>
+      </div>
+      <div style="display: flex; justify-content: center; gap: 18px; font-size: 0.84rem;">
+        <button type="button" id="githubStarLaterBtn" style="background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 4px 8px;" data-i18n="githubStarModal.laterBtn">Talvez depois</button>
+        <button type="button" id="githubStarDismissBtn" style="background: none; border: none; color: var(--text-muted); cursor: pointer; padding: 4px 8px;" data-i18n="githubStarModal.dismissBtn">Não mostrar novamente</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Setup Wizard v2 (3-Step Fast Onboarding) -->
+  <div id="setupWizard" class="wizard-overlay wizard-v2-overlay" style="display: none;">
+    <div class="wizard-v2-card" role="dialog" aria-modal="true" aria-label="Solari Setup">
+
+      <!-- Fixed Header -->
+      <div class="wizard-v2-header">
+        <div class="wizard-v2-brand">
+          <img src="../../SolariPhotoTransparente.png" alt="Solari" class="wizard-v2-logo">
+          <span class="wizard-v2-brand-name">Solari</span>
+          <div class="wizard-v2-steps" role="tablist" aria-label="Setup steps">
+            <button type="button" class="wizard-v2-step active" data-step="1">1</button>
+            <button type="button" class="wizard-v2-step" data-step="2">2</button>
+            <button type="button" class="wizard-v2-step" data-step="3">3</button>
           </div>
+        </div>
+        <div class="wizard-v2-header-actions">
+          <div class="wizard-v2-lang-wrap">
+            <button type="button" id="wizardV2LangBtn" class="wizard-v2-lang-btn" title="Language">🇺🇸 EN</button>
+            <div id="wizardV2LangMenu" class="wizard-v2-lang-menu"></div>
+          </div>
+          <button type="button" id="wizardV2SkipBtn" class="wizard-v2-skip-btn" data-i18n="wizardV2.skip">Pular</button>
         </div>
       </div>
 
-      <!-- Slide 2: Theme Selection -->
-      <div class="wizard-slide" data-slide="2">
-        <h2 data-i18n="wizard.chooseStyle">Choose your Style</h2>
-        <p class="wizard-subtitle" data-i18n="wizard.styleSubtitle">Select a theme that fits your vibe.</p>
-
-        <div class="wizard-drag-tooltip">
-          <span class="drag-icon">💡</span>
-          <span data-i18n="wizard.dragTip">Drag the assistant by its edges to view the main app window below!</span>
-        </div>
-
-        <div class="wizard-theme-layout">
-          <div class="theme-preview-grid-premium">
-            <!-- 12 Theme Options (Radio behavior) -->
-            <div class="theme-card-premium active" data-theme-preview="default">
-              <span class="theme-preview-dot default"></span>
-              <span class="theme-preview-label">Original</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="dark">
-              <span class="theme-preview-dot dark"></span>
-              <span class="theme-preview-label">Dark</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="light">
-              <span class="theme-preview-dot light"></span>
-              <span class="theme-preview-label">Light</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="cyberpunk">
-              <span class="theme-preview-dot cyberpunk"></span>
-              <span class="theme-preview-label">Matrix</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="retro-amber">
-              <span class="theme-preview-dot retro-amber"></span>
-              <span class="theme-preview-label">Retro Amber</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="sakura-breeze">
-              <span class="theme-preview-dot sakura-breeze"></span>
-              <span class="theme-preview-label">Sakura Breeze</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="brutalist-yellow">
-              <span class="theme-preview-dot brutalist-yellow"></span>
-              <span class="theme-preview-label">Brutalist</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="aero-glass">
-              <span class="theme-preview-dot aero-glass"></span>
-              <span class="theme-preview-label">Aero Glass</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="e-ink">
-              <span class="theme-preview-dot e-ink"></span>
-              <span class="theme-preview-label">E-Ink</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="cyber-noir">
-              <span class="theme-preview-dot cyber-noir"></span>
-              <span class="theme-preview-label">Cyber Noir</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="polaroid-70s">
-              <span class="theme-preview-dot polaroid-70s"></span>
-              <span class="theme-preview-label">Polaroid 70s</span>
-            </div>
-            <div class="theme-card-premium" data-theme-preview="aurora-polaris">
-              <span class="theme-preview-dot aurora-polaris"></span>
-              <span class="theme-preview-label">Aurora Polaris</span>
-            </div>
-
-            <!-- Neon Mode Toggle Card -->
-            <div class="theme-card-premium neon-toggle-premium" id="wizardNeonToggleBtn">
-              <span class="theme-preview-dot neon-glow"></span>
-              <span class="theme-preview-label" data-i18n="wizard.themeNeon">Neon Mode</span>
-            </div>
-          </div>
-
-          <!-- Interactive Discord Presence Mockup -->
-          <div class="wizard-mockup-container">
-            <div class="mockup-header" data-i18n="wizard.discordMockupTitle">DISCORD STATUS PREVIEW</div>
-            <div class="discord-mockup-card" id="wizardDiscordMockup">
-              <div class="mockup-header-top">
-                <div class="mockup-avatar"></div>
-                <div class="mockup-user-info">
-                  <div class="mockup-username" data-i18n="wizard.mockupUser">Solari User</div>
-                  <div class="mockup-custom-status" data-i18n="wizard.mockupStatus">🚀 Onboarding</div>
-                </div>
-              </div>
-              <div class="mockup-divider"></div>
-              <div class="mockup-presence-content">
-                <div class="presence-title-playing" id="mockupActivityHeader" data-i18n="wizard.mockupPlaying">JOGANDO</div>
-                <div class="presence-body-layout">
-                  <div class="presence-assets">
-                    <img src="../../SolariPhotoTransparente.png" class="presence-large-asset" alt="Solari Logo">
-                    <div class="presence-small-badge"></div>
-                  </div>
-                  <div class="presence-details-block">
-                    <div class="presence-app-name" data-i18n="wizard.mockupAppName">Solari RPC</div>
-                    <div class="presence-details" data-i18n="wizard.mockupDetails">Configurando o aplicativo</div>
-                    <div class="presence-state" data-i18n="wizard.mockupState">Passo 2 de 7</div>
-                    <div class="presence-time-elapsed" data-i18n="wizard.mockupTime">00:02 decorridos</div>
-                  </div>
-                </div>
-                <div class="presence-buttons-list">
-                  <div class="presence-btn-mock" data-i18n="wizard.mockupBtn">Solari App</div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+      <div class="wizard-v2-progress-track">
+        <div id="wizardV2Progress" class="wizard-v2-progress-fill"></div>
       </div>
 
-      <!-- Slide 3: How It Works -->
-      <div class="wizard-slide" data-slide="3">
-        <h2 data-i18n="wizard.howItWorks">How Solari Works</h2>
-        <div class="concepts-grid">
-          <div class="concept-card">
-            <div class="concept-icon">🤖</div>
-            <h3 data-i18n="wizard.autoDetectTitle">Auto-Detect</h3>
-            <p data-i18n="wizard.autoDetectDesc">Solari automatically detects which game or app you are using and updates your status.</p>
-          </div>
-          <div class="concept-card">
-            <div class="concept-icon">🆔</div>
-            <h3 data-i18n="wizard.profilesTitle">App Profiles</h3>
-            <p data-i18n="wizard.profilesDesc">Each preset can have its own <strong>Client ID</strong>. You can appear as "Playing Visual Studio" and "Playing GTA" correctly without changing settings manually.</p>
-          </div>
-          <div class="concept-card">
-            <div class="concept-icon">🔊</div>
-            <h3 data-i18n="wizard.soundBoardTitle">SoundBoard</h3>
-            <p data-i18n="wizard.soundBoardDesc">Play sounds directly into your Discord voice channel. Requires VB-Cable driver (can be set up later).</p>
-          </div>
-        </div>
-      </div>
+      <!-- Slides Body -->
+      <div class="wizard-v2-body">
 
-      <!-- Slide 4: Behavior Settings -->
-      <div class="wizard-slide" data-slide="4">
-        <h2 data-i18n="wizard.behaviorTitle">⚙️ Quick Settings</h2>
-        <p class="wizard-subtitle" data-i18n="wizard.behaviorSubtitle">Configure how Solari behaves on your system.</p>
+        <!-- Step 1: First Status + Preview + Quick Themes -->
+        <div class="wizard-v2-slide active" data-slide="1">
+          <div class="wizard-v2-step1-grid">
+            <div class="wizard-v2-col-left">
+              <h2 class="wizard-v2-title" data-i18n="wizardV2.step1Title">Configure seu primeiro status</h2>
+              <p class="wizard-v2-subtitle" data-i18n="wizardV2.step1Subtitle">Escolha um preset pronto em 1 clique — sem conta Developer.</p>
 
-        <div class="plugin-toggles-list">
-          <div class="plugin-toggle-item">
-            <div class="plugin-info">
-              <span class="plugin-icon">🚀</span>
-              <div>
-                <h3 data-i18n="wizard.startWithWindows">Start with Windows</h3>
-                <p data-i18n="wizard.startWithWindowsDesc">Launch Solari automatically when your PC boots.</p>
-              </div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="wizardToggleStartWindows" checked>
-              <span class="slider round"></span>
-            </label>
-          </div>
-
-          <div class="plugin-toggle-item">
-            <div class="plugin-info">
-              <span class="plugin-icon">📥</span>
-              <div>
-                <h3 data-i18n="wizard.startMinimized">Start Minimized</h3>
-                <p data-i18n="wizard.startMinimizedDesc">Open in the system tray instead of showing the window.</p>
-              </div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="wizardToggleStartMinimized">
-              <span class="slider round"></span>
-            </label>
-          </div>
-
-          <div class="plugin-toggle-item">
-            <div class="plugin-info">
-              <span class="plugin-icon">🔽</span>
-              <div>
-                <h3 data-i18n="wizard.minimizeToTray">Minimize on Close</h3>
-                <p data-i18n="wizard.minimizeToTrayDesc">Closing the window keeps Solari running in the tray.</p>
-              </div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="wizardToggleMinimizeToTray" checked>
-              <span class="slider round"></span>
-            </label>
-          </div>
-
-          <div class="plugin-toggle-item">
-            <div class="plugin-info">
-              <span class="plugin-icon">🔄</span>
-              <div>
-                <h3 data-i18n="wizard.autoUpdates">Auto-Check Updates</h3>
-                <p data-i18n="wizard.autoUpdatesDesc">Automatically check for new Solari versions on startup.</p>
-              </div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="wizardToggleAutoUpdates" checked>
-              <span class="slider round"></span>
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- Slide 5: Client ID -->
-      <div class="wizard-slide" data-slide="5">
-        <h2 data-i18n="wizard.clientIdTitle">Identidade Base (Client ID)</h2>
-        <p class="wizard-subtitle" data-i18n="wizard.clientIdSubtitle">O Client ID é o código que determina qual nome de "jogo" aparecerá no seu status do Discord.</p>
-        
-        <p class="wizard-hint-premium" data-i18n="wizard.clientIdHint">O Solari exige pelo menos 1 Client ID padrão como fallback. Escolha uma opção pública abaixo ou configure um ID personalizado.</p>
-
-        <!-- Public ID Grid Option A -->
-        <div class="wizard-public-id-grid">
-          <div class="public-id-card" data-public-id="1461859764106428518" data-public-name="Visual Studio Code">
-            <span class="public-id-icon">💻</span>
-            <span class="public-id-name">VS Code</span>
-          </div>
-          <div class="public-id-card" data-public-id="1511612772889264168" data-public-name="Minecraft">
-            <span class="public-id-icon">🧱</span>
-            <span class="public-id-name">Minecraft</span>
-          </div>
-          <div class="public-id-card" data-public-id="1511611871533465790" data-public-name="Spotify">
-            <span class="public-id-icon">🎵</span>
-            <span class="public-id-name">Spotify</span>
-          </div>
-          <div class="public-id-card" data-public-id="1512115961367367681" data-public-name="League of Legends">
-            <span class="public-id-icon">⚔️</span>
-            <span class="public-id-name">League of Legends</span>
-          </div>
-          <div class="public-id-card" data-public-id="1512117570080210964" data-public-name="Figma">
-            <span class="public-id-icon">🎨</span>
-            <span class="public-id-name">Figma</span>
-          </div>
-          <div class="public-id-card active" data-public-id="custom">
-            <span class="public-id-icon">🔧</span>
-            <span class="public-id-name" data-i18n="wizard.clientIdCustomOption">ID Personalizado</span>
-          </div>
-        </div>
-
-        <!-- Custom ID input group -->
-        <div class="wizard-input-group-premium" id="wizardCustomIdContainer">
-          <div class="wizard-input-wrapper">
-            <input type="text" id="wizardClientId" data-i18n-placeholder="wizard.clientIdPlaceholder"
-              placeholder="Cole seu ID de Aplicação do Discord aqui" class="form-control-premium" maxlength="30">
-          </div>
-          <a href="#" id="wizardPortalLink" class="wizard-link" data-i18n="wizard.getPortalLink">Criar Aplicação no Discord Developer Portal</a>
-        </div>
-      </div>
-
-      <!-- Slide 6: Plugins -->
-      <div class="wizard-slide" data-slide="6">
-        <h2 data-i18n="wizard.pluginsTitle">🔌 Plugins</h2>
-        <p class="wizard-subtitle" data-i18n="wizard.pluginsSubtitle">Expand and automate your Discord presence with integrated plugins.</p>
-
-        <div class="wizard-plugins-layout">
-          <!-- Left Column: BetterDiscord Integration & Instructions -->
-          <div class="wizard-bd-column">
-            <div class="wizard-bd-card">
-              <div class="wizard-bd-header">
-                <span class="wizard-bd-logo">💙</span>
-                <div class="wizard-bd-title-group">
-                  <h3 class="wizard-bd-title">BetterDiscord</h3>
-                  <span id="wizardBdStatusBadge" class="wizard-bd-status-badge status-loading">Detectando...</span>
-                </div>
-              </div>
-              <p class="wizard-bd-desc" data-i18n="wizard.bdRequiredDesc">BetterDiscord is required to load client-side integrations into Discord.</p>
-              
-              <div class="wizard-bd-actions">
-                <button id="wizardBdActionBtn" class="wizard-bd-btn-primary">
-                  <span class="btn-spinner hidden">⏳</span>
-                  <span class="btn-label" data-i18n="wizard.bdBtnInstall">Instalar BetterDiscord</span>
+              <div class="wizard-v2-preset-grid">
+                <button type="button" class="wizard-v2-preset-card active" data-starter="valorant">
+                  <span class="preset-ico">🎮</span>
+                  <span class="preset-lbl">Valorant</span>
                 </button>
-                <button id="wizardBdUninstallBtn" class="wizard-bd-btn-secondary hidden" data-i18n="wizard.bdBtnUninstall">Desinstalar</button>
+                <button type="button" class="wizard-v2-preset-card" data-starter="minecraft">
+                  <span class="preset-ico">🧱</span>
+                  <span class="preset-lbl">Minecraft</span>
+                </button>
+                <button type="button" class="wizard-v2-preset-card" data-starter="vscode">
+                  <span class="preset-ico">💻</span>
+                  <span class="preset-lbl">VS Code</span>
+                </button>
+                <button type="button" class="wizard-v2-preset-card" data-starter="spotify">
+                  <span class="preset-ico">🎵</span>
+                  <span class="preset-lbl">Spotify</span>
+                </button>
+                <button type="button" class="wizard-v2-preset-card" data-starter="youtube">
+                  <span class="preset-ico">📺</span>
+                  <span class="preset-lbl">YouTube</span>
+                </button>
+              </div>
+
+              <details id="wizardV2CustomDetails" class="wizard-v2-advanced">
+                <summary data-i18n="wizardV2.advancedClientId">⚙️ Avançado: usar meu próprio Client ID</summary>
+                <div class="wizard-v2-advanced-body">
+                  <input type="text" id="wizardV2ClientId" class="form-control-premium" maxlength="30" placeholder="Client ID (17–20 digits)">
+                  <a href="#" id="wizardV2PortalLink" class="wizard-v2-link" data-i18n="wizardV2.portalLink">Discord Developer Portal ↗</a>
+                </div>
+              </details>
+
+              <div class="wizard-v2-themes-block">
+                <span class="wizard-v2-mini-label" data-i18n="wizardV2.quickTheme">Aparência</span>
+                <div class="wizard-v2-themes-row">
+                  <button type="button" class="wizard-v2-theme-chip active" data-theme-preview="default"><span class="theme-dot default"></span>Original</button>
+                  <button type="button" class="wizard-v2-theme-chip" data-theme-preview="dark"><span class="theme-dot dark"></span>Dark</button>
+                  <button type="button" class="wizard-v2-theme-chip" data-theme-preview="light"><span class="theme-dot light"></span>Light</button>
+                  <button type="button" class="wizard-v2-theme-chip" data-theme-preview="cyberpunk"><span class="theme-dot matrix"></span>Matrix</button>
+                  <button type="button" id="wizardV2NeonBtn" class="wizard-v2-theme-chip neon">✨ Neon</button>
+                </div>
+                <span class="wizard-v2-hint" data-i18n="wizardV2.moreThemesHint">+8 temas disponíveis na galeria do app</span>
               </div>
             </div>
 
-            <!-- Activation Instructions Box -->
-            <div class="wizard-bd-instructions-card">
-              <h4 class="instructions-title" data-i18n="wizard.bdInstTitle">💡 Como Ativar os Plugins</h4>
-              <ol class="instructions-list">
-                <li data-i18n="wizard.bdInstStep1">Abra as Configurações do Discord (ícone de engrenagem ⚙️).</li>
-                <li data-i18n="wizard.bdInstStep2">Na barra lateral, acesse a aba <strong>Plugins</strong> na seção do BetterDiscord.</li>
-                <li data-i18n="wizard.bdInstStep3">Ative a chave (toggle) ao lado de cada plugin desejado.</li>
-              </ol>
-              <p class="instructions-note" data-i18n="wizard.bdInstNote">⚠️ <strong>Nota:</strong> Este passo manual <strong>não é necessário</strong> se o plugin <strong>Solari Manager</strong> estiver instalado e ativado no BetterDiscord, pois ele gerencia os outros plugins automaticamente!</p>
-            </div>
-          </div>
-
-          <!-- Right Column: Plugin Toggles (Scrollable Column) -->
-          <div class="wizard-plugin-toggles">
-            
-            <!-- Solari Manager (FEATURED CORE PLUGIN) -->
-            <div class="plugin-toggle-item plugin-featured">
-              <div class="plugin-info">
-                <span class="plugin-icon">👑</span>
-                <div>
-                  <div class="plugin-title-row">
-                    <h3 data-i18n="wizard.pluginSolariManagerTitle">Solari Manager</h3>
-                    <span class="plugin-badge-featured" data-i18n="wizard.pluginRequiredBadge">Recomendado</span>
+            <div class="wizard-v2-col-right">
+              <div id="wizardV2DiscordBadge" class="wizard-v2-live-badge is-waiting">🟡 Open Discord to display your status</div>
+              <div id="wizardV2PreviewCard" class="wizard-v2-preview-card theme-default">
+                <div class="wprev-top">
+                  <div class="wprev-avatar"></div>
+                  <div>
+                    <div class="wprev-user">Solari User</div>
+                    <div class="wprev-custom-status">Discord Rich Presence</div>
                   </div>
-                  <p data-i18n="wizard.pluginSolariManagerDesc">Core connector. Confirms BetterDiscord is alive and syncs settings.</p>
+                </div>
+                <div class="wprev-divider"></div>
+                <div class="wprev-activity-header" id="wizardV2PreviewHeader">PLAYING</div>
+                <div class="wprev-body">
+                  <img id="wizardV2PreviewImg" class="wprev-img" src="https://i.imgur.com/rh4d5lZ.gif" alt="">
+                  <div class="wprev-meta">
+                    <div id="wizardV2PreviewTitle" class="wprev-title">Valorant</div>
+                    <div id="wizardV2PreviewDetails" class="wprev-details">Competitive Match</div>
+                    <div id="wizardV2PreviewState" class="wprev-state">In Queue</div>
+                    <div id="wizardV2PreviewTime" class="wprev-time">00:01 elapsed</div>
+                  </div>
                 </div>
               </div>
-              <label class="switch">
-                <input type="checkbox" id="wizardToggleManager">
-                <span class="slider round"></span>
-              </label>
             </div>
-
-            <!-- Solari Motion -->
-            <div class="plugin-toggle-item">
-              <div class="plugin-info">
-                <span class="plugin-icon">✨</span>
-                <div>
-                  <h3 data-i18n="wizard.pluginSolariMotionTitle">Solari Motion</h3>
-                  <p data-i18n="wizard.pluginSolariMotionDesc">The most advanced animation system for Discord.</p>
-                </div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="wizardToggleMotion">
-                <span class="slider round"></span>
-              </label>
-            </div>
-
-            <!-- Spotify Sync -->
-            <div class="plugin-toggle-item">
-              <div class="plugin-info">
-                <span class="plugin-icon">🎵</span>
-                <div>
-                  <h3 data-i18n="wizard.pluginSpotifySyncTitle">Spotify Sync</h3>
-                  <p data-i18n="wizard.pluginSpotifySyncDesc">Show what you're listening to with album art.</p>
-                </div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="wizardToggleSpotify">
-                <span class="slider round"></span>
-              </label>
-            </div>
-
-            <!-- Solari Message Tools -->
-            <div class="plugin-toggle-item">
-              <div class="plugin-info">
-                <span class="plugin-icon">💬</span>
-                <div>
-                  <h3 data-i18n="wizard.pluginSolariMessageToolsTitle">Solari MessageTools</h3>
-                  <p data-i18n="wizard.pluginSolariMessageToolsDesc">Macros, quick edit/delete, anti-typing, and translation.</p>
-                </div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="wizardToggleMessageTools">
-                <span class="slider round"></span>
-              </label>
-            </div>
-
-            <!-- Solari Player -->
-            <div class="plugin-toggle-item">
-              <div class="plugin-info">
-                <span class="plugin-icon">🎥</span>
-                <div>
-                  <h3 data-i18n="wizard.pluginSolariPlayerTitle">Solari Player</h3>
-                  <p data-i18n="wizard.pluginSolariPlayerDesc">Premium video player with Picture-in-Picture and theater mode.</p>
-                </div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="wizardTogglePlayer">
-                <span class="slider round"></span>
-              </label>
-            </div>
-
           </div>
         </div>
+
+        <!-- Step 2: Always-On + Auto-Detect + Solari Media + Adaptive BD -->
+        <div class="wizard-v2-slide" data-slide="2">
+          <h2 class="wizard-v2-title" data-i18n="wizardV2.step2Title">Deixe no piloto automático</h2>
+          <p class="wizard-v2-subtitle" data-i18n="wizardV2.step2Subtitle">Os ajustes que mantêm seu status sempre atualizado sem atrapalhar.</p>
+
+          <div class="wizard-v2-toggles">
+            <div class="wizard-v2-toggle-row">
+              <div class="wizard-v2-toggle-info">
+                <span class="wt-icon">🚀</span>
+                <div>
+                  <strong data-i18n="wizardV2.startupTitle">Iniciar com o Windows (silencioso na bandeja)</strong>
+                  <p data-i18n="wizardV2.startupDesc">Abre em segundo plano sem janelas e recebe atualizações silenciosas.</p>
+                </div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="wizardV2ToggleStartup" checked>
+                <span class="slider round"></span>
+              </label>
+            </div>
+
+            <div class="wizard-v2-toggle-row">
+              <div class="wizard-v2-toggle-info">
+                <span class="wt-icon">🔽</span>
+                <div>
+                  <strong data-i18n="wizardV2.trayTitle">Manter na bandeja ao fechar</strong>
+                  <p data-i18n="wizardV2.trayDesc">Clicar no X mantém seu status ativo em segundo plano.</p>
+                </div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="wizardV2ToggleTray" checked>
+                <span class="slider round"></span>
+              </label>
+            </div>
+
+            <div class="wizard-v2-toggle-row">
+              <div class="wizard-v2-toggle-info">
+                <span class="wt-icon">🤖</span>
+                <div>
+                  <strong data-i18n="wizardV2.autoDetectTitle">Detectar jogos automaticamente</strong>
+                  <p data-i18n="wizardV2.autoDetectDesc">Troca seu Rich Presence sozinho ao abrir seus jogos e apps.</p>
+                </div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="wizardV2ToggleAutoDetect" checked>
+                <span class="slider round"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Highlighted Solari Media Extension Card -->
+          <div class="wizard-v2-ext-card">
+            <div class="wizard-v2-ext-info">
+              <span class="wt-icon">🧩</span>
+              <div>
+                <strong data-i18n="wizardV2.extTitle">Extensão Solari Media</strong>
+                <p data-i18n="wizardV2.extDesc">Mostre capas reais e botões clicáveis do YouTube, YT Music, Netflix, Twitch e Prime Video — 100% local.</p>
+              </div>
+            </div>
+            <div class="wizard-v2-ext-action">
+              <button type="button" id="wizardV2ExtBtn" class="wizard-v2-ext-btn" data-i18n="wizardV2.extAddBtn">Adicionar ao Navegador ↗</button>
+              <span id="wizardV2ExtConnectedBadge" class="wizard-v2-ext-badge" style="display: none;" data-i18n="wizardV2.extConnected">✅ Solari Media conectada!</span>
+            </div>
+          </div>
+
+          <!-- Adaptive BetterDiscord strip (hidden unless BD is ok/outdated) -->
+          <div id="wizardV2BdStrip" class="wizard-v2-bd-strip" style="display: none;">
+            <div class="wizard-v2-toggle-info">
+              <span class="wt-icon">💙</span>
+              <span data-i18n="wizardV2.bdDetected">BetterDiscord detectado — ativar Solari Manager + SpotifySync agora?</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="wizardV2ToggleBdPack">
+              <span class="slider round"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Step 3: Ready! -->
+        <div class="wizard-v2-slide" data-slide="3">
+          <div class="wizard-v2-ready">
+            <img src="../../SolariPhotoTransparente.png" alt="Solari" class="wizard-v2-ready-logo">
+            <h2 class="wizard-v2-title" data-i18n="wizardV2.step3Title">Tudo pronto!</h2>
+            <p class="wizard-v2-subtitle" data-i18n="wizardV2.step3Subtitle">Clique abaixo para ativar seu status agora mesmo no Discord.</p>
+
+            <div id="wizardV2DiscordFinalBadge" class="wizard-v2-live-badge is-waiting">🟡 Open Discord to display your status</div>
+            <div id="wizardV2SummaryPills" class="wizard-v2-summary-pills"></div>
+
+            <a href="#" id="wizardV2DiscordInviteLink" class="wizard-v2-community-link" data-i18n="wizardV2.discordCommunity">💬 Entrar no Discord do Solari (presets e suporte)</a>
+          </div>
+        </div>
+
       </div>
 
-      <!-- Slide 7: Browser Extension -->
-      <div class="wizard-slide" data-slide="7">
-        <h2 data-i18n="wizard.extensionTitle">🧩 Browser Extension</h2>
-        <p class="wizard-subtitle" data-i18n="wizard.extensionSubtitle">Sync your browser activities with Solari in real-time.</p>
-
-        <div class="wizard-extension-layout">
-          <!-- Left side: Description / Info -->
-          <div class="wizard-extension-info">
-            <div class="extension-feature-item">
-              <span class="extension-feature-icon">📺</span>
-              <div>
-                <h4 data-i18n="wizard.extFeatureVideoTitle">Media Presence</h4>
-                <p data-i18n="wizard.extFeatureVideoDesc">Show what you watch on YouTube, YouTube Music, Netflix, Twitch, and Prime Video on your Discord profile in real-time.</p>
-              </div>
-            </div>
-
-            <div class="extension-feature-item">
-              <span class="extension-feature-icon">📝</span>
-              <div>
-                <h4 data-i18n="wizard.extFeatureWorkTitle">100% Local Sync</h4>
-                <p data-i18n="wizard.extFeatureWorkDesc">Communicates locally with the Solari App. No external servers and completely private.</p>
-              </div>
-            </div>
-
-            <div class="extension-feature-item">
-              <span class="extension-feature-icon">🛡️</span>
-              <div>
-                <h4 data-i18n="wizard.extFeaturePrivacyTitle">Full Control</h4>
-                <p data-i18n="wizard.extFeaturePrivacyDesc">Enable or disable tracking on any platform individually at any time via the extension menu.</p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Right side: Call to Action card -->
-          <div class="wizard-extension-cta-card">
-            <div class="extension-store-badges">
-              <span class="badge-icon">🧩</span>
-              <h3 data-i18n="wizard.extDownloadHeader">Get the Extension</h3>
-            </div>
-            <p data-i18n="wizard.extDownloadDesc">Compatible with Google Chrome, Microsoft Edge, Brave, and Opera.</p>
-            <button id="wizardExtensionDownloadBtn" class="wizard-extension-btn-primary">
-              <span data-i18n="wizard.extDownloadBtn">Download Extension</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Slide 8: Finish -->
-      <div class="wizard-slide" data-slide="8">
-        <div class="wizard-content-centered">
-          <div class="rocket-animation-wrapper">
-            <img src="../../SolariPhotoTransparente.png" alt="Solari Logo"
-              class="wizard-logo-large-img wizard-finish-logo" id="wizardRocket">
-            <div class="rocket-flame-particles"></div>
-          </div>
-          <h2 data-i18n="wizard.readyTitle">Ready to lift off?</h2>
-          <p class="wizard-subtitle" data-i18n="wizard.readySubtitle">You're all set! Enjoy Solari.</p>
-          
-          <div class="wizard-setup-summary-premium">
-            <ul id="wizardSummaryList">
-              <!-- Dynamically populated in renderer.js -->
-            </ul>
-          </div>
-        </div>
-      </div>
-
-      <!-- Wizard Controls -->
-      <div class="wizard-footer">
-        <div class="step-indicators" style="display: none;">
-          <span class="step-dot active"></span>
-          <span class="step-dot"></span>
-          <span class="step-dot"></span>
-          <span class="step-dot"></span>
-          <span class="step-dot"></span>
-          <span class="step-dot"></span>
-          <span class="step-dot"></span>
-        </div>
-        <div class="wizard-buttons">
-          <button id="wizardBackBtn" class="btn-text" style="display: none;" data-i18n="wizard.back">Back</button>
-          <button id="wizardNextBtn" class="btn-primary-large" data-i18n="wizard.next">Next</button>
-        </div>
+      <!-- Fixed Footer -->
+      <div class="wizard-v2-footer">
+        <button type="button" id="wizardV2BackBtn" class="btn-text" style="display: none;" data-i18n="wizardV2.back">← Voltar</button>
+        <button type="button" id="wizardV2NextBtn" class="btn-primary-large" data-i18n="wizardV2.next">Próximo →</button>
       </div>
     </div>
   </div>

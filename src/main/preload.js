@@ -92,7 +92,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'extension-connected-event',
             'extension-disconnected-event',
             'extension-stats-reset',
-            'rpc-orchestrator-state'
+            'rpc-orchestrator-state',
+            'show-github-star-modal'
         ];
         if (validChannels.includes(channel)) {
             // Use a specific wrapper to allow removal if needed
@@ -123,6 +124,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'soundboard:check-driver-installed',
             'get-client-id',
             'get-ws-port',
+            'complete-setup-batch',
+            'wizard:get-live-status',
             'net:fetch-resource',
             'plugins:fetch-bypass',
             // SoundBoard handlers
@@ -155,6 +158,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'export-logs',
             'export-presets',
             'import-presets',
+            'share-preset',
+            'fetch-shared-preset',
+            'submit-catalog-preset',
+            'community-list-presets',
+            'community-engage-preset',
+            'author-oauth-status',
+            'author-oauth-start',
+            'author-oauth-poll',
+            'author-verify-token',
+            'author-set-display-name',
+            'author-unlink',
             // BD / Plugin Management
             'bd:get-status',
             'bd:check-update',

@@ -246,9 +246,9 @@ const DEFAULT_EXTENSION_IMAGES = {
 };
 
 let appSettings = {
-    startWithWindows: false,
-    startMinimized: false,
-    closeToTray: false,
+    startWithWindows: true,
+    startMinimized: true,
+    closeToTray: true,
     language: 'en', // 'en' or 'pt-BR'
     dontRemindAdmin: false, // Don't show admin warning
     theme: 'default', // 'default', 'dark', 'light'
@@ -257,6 +257,13 @@ let appSettings = {
     showEcoMode: true,
     bdAutoRepair: true, // Background Auto-Repair for BetterDiscord
     advancedTelemetry: true, // v1.11.1: Detailed telemetry toggle
+    trayPromptShown: false,
+    firstRunAt: 0,
+    starModalDismissed: false,
+    starModalRemindAt: 0,
+    showUnverifiedPresets: false,
+    authorToken: '',
+    authorProfile: null,
     useDefaultExtensionClientIds: true,
     extensionMappings: {
         youtube: { presetId: '', clientId: '1461859944390332496' },
@@ -858,6 +865,135 @@ ipcMain.on('save-eco-mode', (event, enabled) => {
 ipcMain.on('complete-setup', () => {
     setupCompleted = true;
     saveData();
+});
+
+// Setup Wizard v2: live environment snapshot (Discord, extension, BD, current settings)
+ipcMain.handle('wizard:get-live-status', () => {
+    return {
+        rpcConnected: !!rpcConnected,
+        extensionConnected: extensionWsId !== null,
+        bdStatus: lastKnownBDStatus || 'unknown',
+        setupCompleted: !!setupCompleted,
+        autoDetectEnabled: !!autoDetectEnabled,
+        clientId: clientId || '',
+        language: appSettings.language || 'en',
+        theme: appSettings.theme || 'default',
+        appSettings: {
+            startWithWindows: !!appSettings.startWithWindows,
+            startMinimized: !!appSettings.startMinimized,
+            closeToTray: !!appSettings.closeToTray,
+            autoCheckAppUpdates: appSettings.autoCheckAppUpdates !== false
+        }
+    };
+});
+
+// Setup Wizard v2: single atomic completion handler (avoids 10+ separate IPC saves)
+ipcMain.handle('complete-setup-batch', async (event, payload = {}) => {
+    const wasCompleted = !!setupCompleted;
+
+    if (payload && payload.skipped === true) {
+        if (!wasCompleted) {
+            setupCompleted = true;
+            appSettings.autoCheckAppUpdates = true;
+            applyAppSettings();
+            saveData();
+        }
+        sendToMainWindow('app-data-synced', appSettings);
+        return { success: true, skipped: true };
+    }
+
+    if (typeof payload.startWithWindows === 'boolean') {
+        appSettings.startWithWindows = payload.startWithWindows;
+    }
+    if (typeof payload.startMinimized === 'boolean') {
+        appSettings.startMinimized = payload.startMinimized;
+    }
+    if (typeof payload.closeToTray === 'boolean') {
+        appSettings.closeToTray = payload.closeToTray;
+        if (payload.closeToTray) appSettings.trayPromptShown = true;
+    }
+    if (typeof payload.autoCheckAppUpdates === 'boolean') {
+        appSettings.autoCheckAppUpdates = payload.autoCheckAppUpdates;
+    }
+    if (typeof payload.language === 'string' && payload.language.trim()) {
+        appSettings.language = payload.language.trim();
+    }
+    if (typeof payload.theme === 'string' && payload.theme.trim()) {
+        appSettings.theme = payload.theme.trim();
+    }
+
+    if (typeof payload.autoDetectEnabled === 'boolean') {
+        autoDetectEnabled = payload.autoDetectEnabled;
+        if (autoDetectEnabled) {
+            startAutoDetection();
+        } else {
+            stopAutoDetection();
+        }
+        sendToMainWindow('autodetect-toggled', autoDetectEnabled);
+    }
+
+    if (typeof payload.clientId === 'string') {
+        const cleanId = payload.clientId.trim().replace(/\D/g, '');
+        if (cleanId) {
+            clientId = cleanId;
+            appSettings.clientId = cleanId;
+        }
+    }
+
+    const willActivateStarter = !!(payload.starterPreset && payload.activateStarterPreset && typeof payload.starterPreset === 'object');
+    if (willActivateStarter) {
+        const sp = payload.starterPreset;
+        const starterName = String(sp.name || '').trim();
+        const starterClientId = String(sp.clientId || clientId || '').trim().replace(/\D/g, '');
+        if (starterName) {
+            const actType = Number.isFinite(Number(sp.activityType)) ? Number(sp.activityType) : 0;
+            const starterObj = {
+                name: starterName,
+                clientId: starterClientId,
+                type: [0, 2, 3, 5].includes(actType) ? actType : 0,
+                details: String(sp.details || ''),
+                state: String(sp.state || ''),
+                largeImageKey: String(sp.largeImageKey || ''),
+                largeImageText: String(sp.largeImageText || starterName),
+                smallImageKey: '',
+                smallImageText: '',
+                timestampMode: 'normal',
+                useTimer: sp.useTimer !== false,
+                timerType: 'elapsed',
+                buttons: []
+            };
+
+            if (!presets.some(p => p && p.name === starterObj.name)) {
+                presets.push(starterObj);
+            }
+
+            const starterActivity = buildActivityFromPreset(starterObj);
+            starterActivity.clientId = starterClientId || clientId;
+            starterActivity.presetName = starterObj.name;
+            starterActivity.startTimestamp = Date.now();
+
+            isEnabled = true;
+            presenceSources.manualPreset.data = starterActivity;
+            presenceSources.manualPreset.active = true;
+            presenceSources.manualPreset.clientId = starterActivity.clientId;
+            presenceSources.manualPreset.presetName = starterObj.name;
+            sendToMainWindow('manual-mode-changed', true);
+            // Let updatePresence() handle any required Client ID switch WITH pendingActivity populated
+            updatePresence();
+        }
+    } else if (clientId && clientId !== currentClientId) {
+        switchRpcClient(clientId).catch(err => {
+            console.error('[Solari] Wizard switchRpcClient error:', err.message);
+        });
+    }
+
+    setupCompleted = true;
+    applyAppSettings();
+    saveData();
+
+    sendToMainWindow('app-data-synced', appSettings);
+    sendToMainWindow('presets-updated', presets);
+    return { success: true };
 });
 
 function applyAppSettings() {
@@ -2023,6 +2159,42 @@ function stopSystemAFKCheck() {
     }
 }
 
+let _trayPromptOpen = false;
+
+function getTrayPromptCopy() {
+    const lang = String(appSettings.language || 'en').toLowerCase();
+    if (lang.startsWith('pt')) {
+        return {
+            title: 'Manter o Solari ativo na bandeja?',
+            message: 'Fechar o app encerra seu Rich Presence no Discord.',
+            detail: 'Se minimizar para a bandeja, o Solari continua leve em segundo plano exibindo seu status e atualizando silenciosamente.',
+            buttons: ['Fechar o app', 'Minimizar para a bandeja']
+        };
+    }
+    if (lang.startsWith('es')) {
+        return {
+            title: '¿Mantener Solari en la bandeja?',
+            message: 'Cerrar la app detiene tu Rich Presence en Discord.',
+            detail: 'Al minimizar a la bandeja, Solari sigue ligero en segundo plano mostrando tu estado y actualizándose en silencio.',
+            buttons: ['Cerrar la app', 'Minimizar a la bandeja']
+        };
+    }
+    if (lang.startsWith('de')) {
+        return {
+            title: 'Solari in der Taskleiste aktiv halten?',
+            message: 'Beim Schließen wird deine Discord Rich Presence beendet.',
+            detail: 'Im Infobereich bleibt Solari leichtgewichtig aktiv und hält deinen Status sowie Updates im Hintergrund aktuell.',
+            buttons: ['App schließen', 'In den Infobereich minimieren']
+        };
+    }
+    return {
+        title: 'Keep Solari running in the tray?',
+        message: 'Closing the app stops your Discord Rich Presence.',
+        detail: 'Minimizing to the tray keeps Solari lightweight in the background so your status stays live and updates silently.',
+        buttons: ['Quit App', 'Minimize to Tray']
+    };
+}
+
 function createWindow() {
     // Log process args for debugging auto-launch detection
     if (CONSTANTS.DEBUG_MODE) console.log('[Solari] process.argv:', JSON.stringify(process.argv));
@@ -2033,6 +2205,40 @@ function createWindow() {
                 if (appSettings.closeToTray) {
                     event.preventDefault();
                     mainWindow.hide();
+                    return false;
+                }
+                if (!appSettings.trayPromptShown && setupCompleted && !_trayPromptOpen) {
+                    event.preventDefault();
+                    _trayPromptOpen = true;
+                    const copy = getTrayPromptCopy();
+                    showRendererDialog({
+                        type: 'question',
+                        title: copy.title,
+                        message: copy.message,
+                        detail: copy.detail,
+                        buttons: copy.buttons,
+                        defaultId: 1,
+                        cancelId: 0
+                    }).then(({ response }) => {
+                        _trayPromptOpen = false;
+                        appSettings.trayPromptShown = true;
+                        if (response === 1) {
+                            appSettings.closeToTray = true;
+                            saveData();
+                            if (mainWindow && !mainWindow.isDestroyed()) {
+                                sendToMainWindow('app-data-synced', appSettings);
+                                mainWindow.hide();
+                            }
+                        } else if (response === 0) {
+                            saveData();
+                            isQuitting = true;
+                            app.quit();
+                        } else {
+                            saveData();
+                        }
+                    }).catch(() => {
+                        _trayPromptOpen = false;
+                    });
                     return false;
                 } else {
                     isQuitting = true;
@@ -2657,7 +2863,8 @@ function setActivity(activity, presetClientId = null) {
 
 
     // Get activity type (0=Playing, 1=Streaming, 2=Listening, 3=Watching, 5=Competing)
-    const activityType = finalActivity.type !== undefined ? finalActivity.type : 0;
+    const rawActivityType = finalActivity.type !== undefined ? finalActivity.type : finalActivity.activityType;
+    const activityType = rawActivityType !== undefined ? Number(rawActivityType) : 0;
     if (CONSTANTS.DEBUG_MODE) console.log('[Solari] Activity type:', activityType);
 
     // DEDUPLICATION CHECK:
@@ -2782,14 +2989,14 @@ function setActivity(activity, presetClientId = null) {
     if (updateTimeout) clearTimeout(updateTimeout);
 
     updateTimeout = setTimeout(async () => {
-        // Build the activity object with proper Discord RPC format
+        // Build the activity object with proper Discord RPC format (omit empty strings — Discord rejects empty URLs/fields)
         const rpcActivity = {
             type: activityType,
-            url: finalActivity.url,
-            details: finalActivity.details,
-            details_url: finalActivity.detailsUrl,
-            state: finalActivity.state,
-            state_url: finalActivity.stateUrl,
+            url: finalActivity.url || undefined,
+            details: finalActivity.details || undefined,
+            details_url: finalActivity.detailsUrl || undefined,
+            state: finalActivity.state || undefined,
+            state_url: finalActivity.stateUrl || undefined,
             timestamps: timestamps,
             assets: assets,
             instance: false
@@ -3854,6 +4061,403 @@ ipcMain.handle('import-presets', async () => {
         }
     }
     return { success: false };
+});
+
+// Quick Preset Sharing & Verified Community Catalog (3 presets / 24h / IP)
+const PRESETS_SHARE_API_URL = 'https://solarirpc.com/presets.php';
+
+function sanitizePresetText(val, maxLen = 128) {
+    if (typeof val !== 'string') return '';
+    return val
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+        .trim()
+        .slice(0, maxLen);
+}
+
+function sanitizeHttpsUrl(val, maxLen = 256) {
+    const s = sanitizePresetText(val, maxLen);
+    if (!s) return '';
+    try {
+        const parsed = new URL(s);
+        if (parsed.protocol !== 'https:') return '';
+        if (parsed.username || parsed.password) return '';
+        const h = parsed.hostname.toLowerCase();
+        if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || h === '127.0.0.1' || h === '0.0.0.0' || h === '::1') return '';
+        return parsed.toString();
+    } catch (_) {
+        return '';
+    }
+}
+
+function sanitizeImageKeyOrUrl(val, maxLen = 256) {
+    const s = sanitizePresetText(val, maxLen);
+    if (!s) return '';
+    if (s.includes('://') || /^[a-z][a-z0-9+.-]*:/i.test(s)) {
+        return sanitizeHttpsUrl(s, maxLen);
+    }
+    return /^[a-zA-Z0-9_\-.]{1,128}$/.test(s) ? s : '';
+}
+
+function sanitizePresetData(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const name = sanitizePresetText(raw.name || '', 80);
+    if (!name) return null;
+    const actNum = parseInt(raw.activityType ?? raw.type ?? 0, 10);
+    const activityType = [0, 2, 3, 5].includes(actNum) ? actNum : 0;
+    const clientIdDigits = String(raw.clientId || '').replace(/\D/g, '');
+    const clientId = (clientIdDigits.length >= 15 && clientIdDigits.length <= 24) ? clientIdDigits : '';
+    const buttons = Array.isArray(raw.buttons)
+        ? raw.buttons.slice(0, 2).map(b => ({
+            label: sanitizePresetText(b?.label || '', 32),
+            url: sanitizeHttpsUrl(b?.url || '', 512)
+        })).filter(b => b.label && b.url)
+        : [];
+    const btn1Url = sanitizeHttpsUrl(raw.button1Url || buttons[0]?.url || '', 512);
+    const btn2Url = sanitizeHttpsUrl(raw.button2Url || buttons[1]?.url || '', 512);
+    return {
+        name,
+        clientId,
+        activityType,
+        type: activityType,
+        details: sanitizePresetText(raw.details || '', 128),
+        detailsUrl: sanitizeHttpsUrl(raw.detailsUrl || '', 256),
+        state: sanitizePresetText(raw.state || '', 128),
+        stateUrl: sanitizeHttpsUrl(raw.stateUrl || '', 256),
+        largeImageKey: sanitizeImageKeyOrUrl(raw.largeImageKey || raw.largeImage || '', 256),
+        largeImageText: sanitizePresetText(raw.largeImageText || '', 128),
+        largeImageUrl: sanitizeHttpsUrl(raw.largeImageUrl || raw.largeImageLink || '', 256),
+        smallImageKey: sanitizeImageKeyOrUrl(raw.smallImageKey || raw.smallImage || '', 256),
+        smallImageText: sanitizePresetText(raw.smallImageText || '', 128),
+        smallImageUrl: sanitizeHttpsUrl(raw.smallImageUrl || raw.smallImageLink || '', 256),
+        button1Label: btn1Url ? sanitizePresetText(raw.button1Label || buttons[0]?.label || '', 32) : '',
+        button1Url: btn1Url,
+        button2Label: btn2Url ? sanitizePresetText(raw.button2Label || buttons[1]?.label || '', 32) : '',
+        button2Url: btn2Url,
+        partySize: Math.max(0, Math.min(9999, parseInt(raw.partySize ?? raw.partyCurrent ?? 0, 10) || 0)),
+        partyMax: Math.max(0, Math.min(9999, parseInt(raw.partyMax ?? 0, 10) || 0)),
+        useTimer: Boolean(raw.useTimer),
+        timerType: ['none', 'elapsed', 'custom', 'remaining', 'local'].includes(raw.timerType) ? raw.timerType : 'none',
+        buttons
+    };
+}
+
+function getSafeAuthorToken() {
+    return (appSettings && typeof appSettings.authorToken === 'string') ? appSettings.authorToken.trim() : '';
+}
+
+ipcMain.handle('share-preset', async (event, preset) => {
+    try {
+        const rawInput = (preset && typeof preset === 'object' && preset.preset && typeof preset.preset === 'object')
+            ? preset.preset
+            : preset;
+        const includeClientId = !(preset && typeof preset === 'object' && preset.includeClientId === false);
+        const clean = sanitizePresetData(rawInput);
+        if (!clean) {
+            return { success: false, error: 'invalid_preset' };
+        }
+        if (!includeClientId) {
+            clean.clientId = '';
+        }
+        const payload = { preset: clean };
+        const tok = getSafeAuthorToken();
+        if (tok) payload.authorToken = tok;
+
+        const response = await fetch(`${PRESETS_SHARE_API_URL}?action=share`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': CONSTANTS.APP_USER_AGENT
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10000)
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+            return {
+                success: false,
+                error: data.error || `http_${response.status}`,
+                status: response.status,
+                remaining: data.remaining ?? 0,
+                limit: data.limit ?? 3,
+                retryAfterHours: data.retryAfterHours ?? null
+            };
+        }
+        return data;
+    } catch (err) {
+        console.error('[Solari] share-preset error:', err.message);
+        return { success: false, error: 'network_error' };
+    }
+});
+
+ipcMain.handle('fetch-shared-preset', async (event, rawCodeOrUrl) => {
+    try {
+        let raw = String(rawCodeOrUrl || '').trim();
+        const urlMatch = raw.match(/[?&]code=([A-Za-z0-9]{4,10})/i);
+        if (urlMatch) raw = urlMatch[1];
+        const code = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (!/^[A-Z0-9]{4,10}$/.test(code)) {
+            return { success: false, error: 'invalid_code' };
+        }
+        const response = await fetch(`${PRESETS_SHARE_API_URL}?action=get&code=${encodeURIComponent(code)}`, {
+            method: 'GET',
+            headers: {
+                'User-Agent': CONSTANTS.APP_USER_AGENT,
+                'Cache-Control': 'no-cache'
+            },
+            signal: AbortSignal.timeout(10000)
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+            return {
+                success: false,
+                error: data.error || `http_${response.status}`,
+                status: response.status
+            };
+        }
+        const clean = sanitizePresetData(data.preset);
+        if (!clean) {
+            return { success: false, error: 'invalid_preset' };
+        }
+        return {
+            success: true,
+            code: data.code,
+            preset: clean,
+            author: data.author && typeof data.author === 'object' ? {
+                displayName: sanitizePresetText(data.author.displayName || '', 64),
+                isVerified: Boolean(data.author.isVerified),
+                isDeveloper: Boolean(data.author.isDeveloper)
+            } : null,
+            downloads: data.downloads || 0
+        };
+    } catch (err) {
+        console.error('[Solari] fetch-shared-preset error:', err.message);
+        return { success: false, error: 'network_error' };
+    }
+});
+
+// Submit preset to public community catalog (immediately visible under "Unverified", queued for Official review)
+ipcMain.handle('submit-catalog-preset', async (event, { preset, author, note, includeClientId = true } = {}) => {
+    try {
+        const clean = sanitizePresetData(preset);
+        if (!clean) {
+            return { success: false, error: 'invalid_preset' };
+        }
+        if (includeClientId === false) {
+            clean.clientId = '';
+        }
+        const payload = {
+            preset: clean,
+            author: sanitizePresetText(author || '', 32),
+            note: sanitizePresetText(note || '', 300)
+        };
+        const tok = getSafeAuthorToken();
+        if (tok) payload.authorToken = tok;
+
+        const response = await fetch(`${TRACKER_URL}?action=submit_catalog_preset`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': CONSTANTS.APP_USER_AGENT
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(10000)
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success) {
+            return {
+                success: false,
+                error: data.error || `http_${response.status}`,
+                status: response.status,
+                remaining: data.remaining ?? 0,
+                limit: data.limit ?? 3,
+                retryAfterHours: data.retryAfterHours ?? null
+            };
+        }
+        return data;
+    } catch (err) {
+        console.error('[Solari] submit-catalog-preset error:', err.message);
+        return { success: false, error: 'network_error' };
+    }
+});
+
+// Community catalog list (official approved presets + optional unverified community presets)
+ipcMain.handle('community-list-presets', async (event, options = {}) => {
+    try {
+        const qs = new URLSearchParams({
+            action: 'community_list',
+            include_unverified: options.includeUnverified ? '1' : '0',
+            source: ['all', 'official', 'unverified'].includes(options.source) ? options.source : 'all',
+            sort: ['trending', 'recent', 'name'].includes(options.sort) ? options.sort : 'trending',
+            type: ['all', 'playing', 'watching', 'listening', 'competing'].includes(options.type) ? options.type : 'all',
+            client_id: ['all', 'with', 'without'].includes(options.clientId) ? options.clientId : 'all'
+        });
+        const response = await fetch(`${PRESETS_SHARE_API_URL}?${qs.toString()}`, {
+            method: 'GET',
+            headers: {
+                'User-Agent': CONSTANTS.APP_USER_AGENT,
+                'Cache-Control': 'no-cache'
+            },
+            signal: AbortSignal.timeout(10000)
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.success || !Array.isArray(data.presets)) {
+            return { success: false, error: data.error || `http_${response.status}`, presets: [] };
+        }
+        return { success: true, presets: data.presets };
+    } catch (err) {
+        console.error('[Solari] community-list-presets error:', err.message);
+        return { success: false, error: 'network_error', presets: [] };
+    }
+});
+
+ipcMain.handle('community-engage-preset', async (event, { id, type, reason } = {}) => {
+    try {
+        const presetId = parseInt(id, 10);
+        if (!presetId || !['install', 'like', 'report'].includes(type)) {
+            return { success: false, error: 'invalid_params' };
+        }
+        const response = await fetch(`${PRESETS_SHARE_API_URL}?action=community_engage`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': CONSTANTS.APP_USER_AGENT
+            },
+            body: JSON.stringify({
+                id: presetId,
+                type,
+                reason: sanitizePresetText(reason || '', 120)
+            }),
+            signal: AbortSignal.timeout(8000)
+        });
+        return await response.json().catch(() => ({ success: false }));
+    } catch (err) {
+        return { success: false, error: 'network_error' };
+    }
+});
+
+// Server-side Discord OAuth2 identity verification (zero-secret open-source safe pairing)
+ipcMain.handle('author-oauth-status', async () => {
+    try {
+        const res = await fetch(`${PRESETS_SHARE_API_URL}?action=oauth_status`, {
+            headers: { 'User-Agent': CONSTANTS.APP_USER_AGENT },
+            signal: AbortSignal.timeout(8000)
+        });
+        const data = await res.json().catch(() => ({}));
+        const tok = getSafeAuthorToken();
+        let profile = null;
+        if (tok) {
+            const ver = await fetch(`${PRESETS_SHARE_API_URL}?action=author_verify_check`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'User-Agent': CONSTANTS.APP_USER_AGENT },
+                body: JSON.stringify({ token: tok }),
+                signal: AbortSignal.timeout(8000)
+            });
+            const verData = await ver.json().catch(() => ({}));
+            if (ver.ok && verData.success && verData.author) {
+                profile = verData.author;
+                appSettings.authorProfile = profile;
+                saveData();
+            } else {
+                appSettings.authorToken = '';
+                appSettings.authorProfile = null;
+                saveData();
+            }
+        }
+        return {
+            success: true,
+            oauthConfigured: Boolean(data.oauthConfigured),
+            author: profile
+        };
+    } catch (err) {
+        return { success: false, oauthConfigured: false, author: appSettings.authorProfile || null };
+    }
+});
+
+ipcMain.handle('author-oauth-start', async () => {
+    try {
+        const pair = crypto.randomBytes(16).toString('hex');
+        const url = `${PRESETS_SHARE_API_URL}?action=oauth_start&pair=${pair}`;
+        shell.openExternal(url);
+        return { success: true, pair };
+    } catch (err) {
+        return { success: false, error: err.message };
+    }
+});
+
+ipcMain.handle('author-oauth-poll', async (event, pair) => {
+    try {
+        const cleanPair = String(pair || '').toLowerCase();
+        if (!/^[a-f0-9]{32}$/.test(cleanPair)) {
+            return { success: false, error: 'invalid_pair' };
+        }
+        const res = await fetch(`${PRESETS_SHARE_API_URL}?action=oauth_poll&pair=${cleanPair}`, {
+            headers: { 'User-Agent': CONSTANTS.APP_USER_AGENT, 'Cache-Control': 'no-cache' },
+            signal: AbortSignal.timeout(8000)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data && data.success && data.verified && data.token && data.author) {
+            appSettings.authorToken = data.token;
+            appSettings.authorProfile = data.author;
+            saveData();
+            return { success: true, verified: true, author: data.author };
+        }
+        return data;
+    } catch (err) {
+        return { success: false, error: 'network_error' };
+    }
+});
+
+ipcMain.handle('author-verify-token', async () => {
+    const tok = getSafeAuthorToken();
+    if (!tok) return { success: false, author: null };
+    try {
+        const ver = await fetch(`${PRESETS_SHARE_API_URL}?action=author_verify_check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': CONSTANTS.APP_USER_AGENT },
+            body: JSON.stringify({ token: tok }),
+            signal: AbortSignal.timeout(8000)
+        });
+        const data = await ver.json().catch(() => ({}));
+        if (ver.ok && data.success && data.author) {
+            appSettings.authorProfile = data.author;
+            saveData();
+            return { success: true, author: data.author };
+        }
+        return { success: false, author: null };
+    } catch (err) {
+        return { success: false, author: appSettings.authorProfile || null };
+    }
+});
+
+ipcMain.handle('author-set-display-name', async (event, displayName) => {
+    const tok = getSafeAuthorToken();
+    if (!tok) return { success: false, error: 'not_verified' };
+    try {
+        const cleanName = sanitizePresetText(String(displayName || ''), 32);
+        const res = await fetch(`${PRESETS_SHARE_API_URL}?action=author_set_display_name`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': CONSTANTS.APP_USER_AGENT },
+            body: JSON.stringify({ token: tok, displayName: cleanName }),
+            signal: AbortSignal.timeout(8000)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success && data.author) {
+            appSettings.authorProfile = data.author;
+            saveData();
+            return { success: true, author: data.author };
+        }
+        return { success: false, error: data.error || 'invalid_display_name' };
+    } catch (err) {
+        return { success: false, error: 'network_error' };
+    }
+});
+
+ipcMain.handle('author-unlink', () => {
+    appSettings.authorToken = '';
+    appSettings.authorProfile = null;
+    saveData();
+    return { success: true };
 });
 
 // Get App Version
@@ -8617,7 +9221,7 @@ function buildActivityFromPreset(preset) {
     }
 
     return {
-        type: preset.type || 0,
+        type: preset.type !== undefined ? preset.type : (preset.activityType !== undefined ? preset.activityType : 0),
         details: preset.details || undefined,
         detailsUrl: preset.detailsUrl || undefined,
         state: preset.state || undefined,
@@ -9124,6 +9728,10 @@ app.whenReady().then(async () => {
     // Phase 2: Load settings (blocking disk read, but splash is already visible now)
     const _loadStart = Date.now();
     loadData();
+    if (!appSettings.firstRunAt || appSettings.firstRunAt <= 0) {
+        appSettings.firstRunAt = Date.now();
+        saveData();
+    }
     console.log(`[Solari] Phase 2 (loadData): ${Date.now() - _loadStart}ms`);
 
 
@@ -9206,6 +9814,23 @@ app.whenReady().then(async () => {
 
         // Show changelog if this is a new version
         setTimeout(() => showChangelog(), 1500);
+
+        // Show gentle GitHub Star modal once after 3 days of usage (never on hidden startup or during setup)
+        const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+        if (
+            !shouldStartHidden &&
+            setupCompleted &&
+            !appSettings.starModalDismissed &&
+            Date.now() >= (appSettings.starModalRemindAt || 0) &&
+            appSettings.firstRunAt > 0 &&
+            (Date.now() - appSettings.firstRunAt) >= THREE_DAYS_MS
+        ) {
+            setTimeout(() => {
+                if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+                    mainWindow.webContents.send('show-github-star-modal');
+                }
+            }, 25000);
+        }
 
         // Re-send current RPC status to catch any missed events during page load
         setTimeout(() => {

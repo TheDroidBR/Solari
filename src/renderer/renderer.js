@@ -1378,8 +1378,12 @@ function syncSettingsUI(loadedSettings) {
     }
 }
 
-ipcRenderer.on('app-data-synced', (event, appSettings) => {
-    syncSettingsUI(appSettings);
+ipcRenderer.on('app-data-synced', (event, syncedSettings) => {
+    if (syncedSettings && typeof syncedSettings === 'object') {
+        appSettings = { ...appSettings, ...syncedSettings };
+        document.dispatchEvent(new CustomEvent('solari-settings-updated', { detail: appSettings }));
+    }
+    syncSettingsUI(syncedSettings);
 });
 
 ipcRenderer.send('get-data');
@@ -2130,6 +2134,7 @@ function renderPresets(presets) {
       ${appBadge}
       <div class="preset-actions">
           ${pinBtnHtml}
+          <span class="preset-share" data-index="${index}" data-name="${escapeHtml(preset.name)}" title="${escapeHtml(t('presetShare.shareTooltip') || 'Share preset via link/code (3/day)')}">🔗</span>
           <span class="preset-replace" data-index="${index}" data-name="${escapeHtml(preset.name)}" title="Substituir com dados atuais">🔄</span>
           <span class="preset-delete" data-index="${index}" data-name="${escapeHtml(preset.name)}" title="Excluir">✖</span>
       </div>
@@ -2138,6 +2143,15 @@ function renderPresets(presets) {
             if (e.target.classList.contains('preset-pin-btn')) {
                 e.stopPropagation();
                 ipcRenderer.send('toggle-pinned-preset', e.target.dataset.name);
+                return;
+            }
+            if (e.target.classList.contains('preset-share')) {
+                e.stopPropagation();
+                const shareIdx = parseInt(e.target.dataset.index, 10);
+                const targetPreset = localPresets[shareIdx];
+                if (targetPreset) {
+                    handleQuickSharePreset(targetPreset, e.target);
+                }
                 return;
             }
             if (e.target.classList.contains('preset-delete')) {
@@ -3471,6 +3485,601 @@ if (importPresetsBtn) {
     });
 }
 
+// Quick Preset Sharing (Server-side limit: 3 presets/day/IP)
+const sharePresetModal = document.getElementById('sharePresetModal');
+const sharePresetCodeText = document.getElementById('sharePresetCodeText');
+const sharePresetUrlInput = document.getElementById('sharePresetUrlInput');
+const sharePresetQuotaText = document.getElementById('sharePresetQuotaText');
+const copyShareCodeBtn = document.getElementById('copyShareCodeBtn');
+const copyShareUrlBtn = document.getElementById('copyShareUrlBtn');
+const closeSharePresetBtn = document.getElementById('closeSharePresetBtn');
+
+const importCodeModal = document.getElementById('importCodeModal');
+const importSharedCodeBtn = document.getElementById('importSharedCodeBtn');
+const importSharedCodeInput = document.getElementById('importSharedCodeInput');
+const cancelImportCodeBtn = document.getElementById('cancelImportCodeBtn');
+const confirmImportCodeBtn = document.getElementById('confirmImportCodeBtn');
+
+let _shareRequestInFlight = false;
+
+async function resolvePresetDiscordClientId(preset) {
+    const rawCid = String(preset?.clientId || '').trim();
+    if (rawCid) {
+        if (Array.isArray(identities)) {
+            const match = identities.find(i => i && (i.id === rawCid || i.clientId === rawCid));
+            if (match && match.clientId) {
+                const digits = String(match.clientId).replace(/\D/g, '');
+                if (digits.length >= 15 && digits.length <= 24) return digits;
+            }
+        }
+        const directDigits = rawCid.replace(/\D/g, '');
+        if (directDigits.length >= 15 && directDigits.length <= 24) return directDigits;
+    }
+    try {
+        const globalId = await ipcRenderer.invoke('get-global-client-id');
+        const gDigits = String(globalId || '').replace(/\D/g, '');
+        if (gDigits.length >= 15 && gDigits.length <= 24) return gDigits;
+    } catch (_) {}
+    return '';
+}
+
+async function handleQuickSharePreset(preset, iconEl) {
+    if (_shareRequestInFlight || !preset) return;
+    _shareRequestInFlight = true;
+    const origText = iconEl ? iconEl.textContent : '🔗';
+    if (iconEl) iconEl.textContent = '⏳';
+
+    try {
+        const resolvedCid = await resolvePresetDiscordClientId(preset);
+        const preparedPreset = { ...preset, clientId: resolvedCid };
+        const result = await ipcRenderer.invoke('share-preset', { preset: preparedPreset, includeClientId: Boolean(resolvedCid) });
+        if (!result || !result.success) {
+            if (result && result.error === 'rate_limit') {
+                const hrs = result.retryAfterHours || 24;
+                const msg = (t('presetShare.rateLimitToast') || 'Daily share limit reached (3/day). Try again in {hours}h.').replace('{hours}', String(hrs));
+                showToast('⏳', msg, 'error');
+            } else {
+                const msg = (t('presetShare.shareError') || 'Could not share preset: {error}').replace('{error}', (result && result.error) || 'error');
+                showToast('❌', msg, 'error');
+            }
+            return;
+        }
+
+        if (sharePresetCodeText) sharePresetCodeText.textContent = result.code;
+        if (sharePresetUrlInput) sharePresetUrlInput.value = result.url;
+        if (sharePresetQuotaText) {
+            sharePresetQuotaText.textContent = (t('presetShare.quotaRemaining') || 'Daily shares remaining: {remaining}/{limit}')
+                .replace('{remaining}', String(result.remaining ?? 0))
+                .replace('{limit}', String(result.limit ?? 3));
+        }
+        const shareCidInfo = document.getElementById('sharePresetClientIdInfo');
+        if (shareCidInfo) {
+            if (resolvedCid) {
+                shareCidInfo.textContent = (t('presetShare.shareClientIdIncluded') || '🆔 Client ID incluído ({clientId}). Não há problema nenhum em compartilhar o Client ID — é apenas um identificador público do Discord Developer, não um token ou senha.')
+                    .replace('{clientId}', resolvedCid);
+            } else {
+                shareCidInfo.textContent = t('presetShare.shareClientIdEmpty') || '🌐 Sem Client ID vinculado — quem importar usará o próprio Client ID padrão.';
+            }
+        }
+        const shareAuthorEl = document.getElementById('sharePresetAuthorBadge');
+        if (shareAuthorEl) {
+            if (result.author && result.author.displayName) {
+                shareAuthorEl.style.display = 'flex';
+                shareAuthorEl.innerHTML = '';
+                const label = document.createElement('span');
+                label.textContent = (t('presetShare.sharedByLabel') || 'By') + ' ';
+                const nameEl = document.createElement('strong');
+                nameEl.textContent = String(result.author.displayName).replace(/^@+/, '');
+                shareAuthorEl.appendChild(label);
+                shareAuthorEl.appendChild(nameEl);
+                if (result.author.isDeveloper) {
+                    const b = document.createElement('span');
+                    b.className = 'preset-badge-gold';
+                    b.textContent = '★ DEV';
+                    shareAuthorEl.appendChild(b);
+                } else if (result.author.isVerified) {
+                    const b = document.createElement('span');
+                    b.className = 'preset-badge-verified';
+                    b.textContent = '✓';
+                    shareAuthorEl.appendChild(b);
+                }
+            } else {
+                shareAuthorEl.style.display = 'none';
+            }
+        }
+        sharePresetModal?.classList.add('active');
+        try {
+            await navigator.clipboard.writeText(result.url);
+            showToast('🔗', t('presetShare.copiedLink') || 'Share link copied to clipboard!', 'success');
+        } catch (_) {}
+    } catch (err) {
+        const msg = (t('presetShare.shareError') || 'Could not share preset: {error}').replace('{error}', err.message || 'error');
+        showToast('❌', msg, 'error');
+    } finally {
+        _shareRequestInFlight = false;
+        if (iconEl) iconEl.textContent = origText;
+    }
+}
+
+copyShareCodeBtn?.addEventListener('click', async () => {
+    const code = sharePresetCodeText?.textContent?.trim();
+    if (!code) return;
+    try {
+        await navigator.clipboard.writeText(code);
+        showToast('✅', t('presetShare.copiedCode') || 'Code copied to clipboard!', 'success');
+    } catch (_) {}
+});
+
+copyShareUrlBtn?.addEventListener('click', async () => {
+    const url = sharePresetUrlInput?.value?.trim();
+    if (!url) return;
+    try {
+        await navigator.clipboard.writeText(url);
+        showToast('✅', t('presetShare.copiedLink') || 'Share link copied to clipboard!', 'success');
+    } catch (_) {}
+});
+
+closeSharePresetBtn?.addEventListener('click', () => sharePresetModal?.classList.remove('active'));
+sharePresetModal?.addEventListener('click', (e) => {
+    if (e.target === sharePresetModal) sharePresetModal.classList.remove('active');
+});
+
+importSharedCodeBtn?.addEventListener('click', () => {
+    if (importSharedCodeInput) importSharedCodeInput.value = '';
+    importCodeModal?.classList.add('active');
+    setTimeout(() => importSharedCodeInput?.focus(), 60);
+});
+
+cancelImportCodeBtn?.addEventListener('click', () => importCodeModal?.classList.remove('active'));
+importCodeModal?.addEventListener('click', (e) => {
+    if (e.target === importCodeModal) importCodeModal.classList.remove('active');
+});
+
+confirmImportCodeBtn?.addEventListener('click', async () => {
+    const raw = (importSharedCodeInput?.value || '').trim();
+    if (!raw) {
+        showToast('⚠️', t('presetShare.invalidCode') || 'Please enter a valid preset code or link.', 'warning');
+        return;
+    }
+    const origLabel = confirmImportCodeBtn.textContent;
+    confirmImportCodeBtn.disabled = true;
+    confirmImportCodeBtn.textContent = t('presetShare.importing') || 'Importing...';
+    try {
+        const result = await ipcRenderer.invoke('fetch-shared-preset', raw);
+        if (!result || !result.success || !result.preset) {
+            const errKey = (result && result.error === 'not_found') ? 'presetShare.notFound' : (result && result.error === 'invalid_code' ? 'presetShare.invalidCode' : 'presetShare.importError');
+            const fallback = errKey === 'presetShare.notFound'
+                ? 'Preset code not found or expired.'
+                : errKey === 'presetShare.invalidCode'
+                    ? 'Please enter a valid preset code or link.'
+                    : 'Could not import preset: {error}';
+            showToast('❌', (t(errKey) || fallback).replace('{error}', (result && result.error) || 'error'), 'error');
+            return;
+        }
+
+        const imported = { ...result.preset };
+        // Ensure unique local preset name to prevent silent collision
+        let baseName = String(imported.name || 'Shared Preset').trim();
+        let finalName = baseName;
+        let suffix = 2;
+        while (Array.isArray(localPresets) && localPresets.some(p => p.name === finalName)) {
+            finalName = `${baseName} (${suffix++})`;
+        }
+        imported.name = finalName;
+
+        // Bind shared numeric Discord Client ID to a local identity automatically
+        const sharedCid = String(imported.clientId || '').replace(/\D/g, '');
+        if (sharedCid.length >= 15 && sharedCid.length <= 24) {
+            const existingId = Array.isArray(identities) ? identities.find(i => i && i.clientId === sharedCid) : null;
+            if (existingId) {
+                imported.clientId = existingId.id;
+            } else {
+                const newIdentityId = 'identity_' + Date.now() + Math.random().toString(36).substr(2, 5);
+                await ipcRenderer.invoke('add-identity', { id: newIdentityId, name: baseName.slice(0, 64), clientId: sharedCid });
+                await loadIdentities();
+                imported.clientId = newIdentityId;
+            }
+        } else {
+            imported.clientId = '';
+        }
+
+        ipcRenderer.send('save-preset', imported);
+        importCodeModal?.classList.remove('active');
+        showToast('📥', (t('presetShare.importSuccess') || 'Preset "{name}" imported!').replace('{name}', finalName), 'success');
+    } catch (err) {
+        showToast('❌', (t('presetShare.importError') || 'Could not import preset: {error}').replace('{error}', err.message || 'error'), 'error');
+    } finally {
+        confirmImportCodeBtn.disabled = false;
+        confirmImportCodeBtn.textContent = origLabel;
+    }
+});
+
+// Submit preset to public community catalog (Unverified immediately, queued for Official approval)
+const submitCatalogPresetModal = document.getElementById('submitCatalogPresetModal');
+const catalogSubmitSelect = document.getElementById('catalogSubmitSelect');
+const catalogIncludeClientId = document.getElementById('catalogIncludeClientId');
+const catalogClientIdPreview = document.getElementById('catalogClientIdPreview');
+const catalogSubmitAuthor = document.getElementById('catalogSubmitAuthor');
+const catalogSubmitNote = document.getElementById('catalogSubmitNote');
+
+async function updateCatalogClientIdPreview() {
+    if (!catalogClientIdPreview) return;
+    const idx = parseInt(catalogSubmitSelect?.value || '-1', 10);
+    const preset = Array.isArray(localPresets) ? localPresets[idx] : null;
+    if (!catalogIncludeClientId?.checked) {
+        catalogClientIdPreview.textContent = t('presetShare.clientIdExcludedPreview') || 'Client ID não será incluído — usuários usarão o próprio Client ID padrão.';
+        catalogClientIdPreview.style.color = '#cbd5e1';
+        return;
+    }
+    const cid = preset ? await resolvePresetDiscordClientId(preset) : '';
+    if (cid) {
+        catalogClientIdPreview.textContent = (t('presetShare.clientIdIncludedPreview') || 'Será compartilhado: {clientId}').replace('{clientId}', cid);
+        catalogClientIdPreview.style.color = '#86efac';
+    } else {
+        catalogClientIdPreview.textContent = t('presetShare.clientIdNonePreview') || 'Nenhum Client ID numérico encontrado para este preset.';
+        catalogClientIdPreview.style.color = '#fcd34d';
+    }
+}
+const cancelCatalogSubmitBtn = document.getElementById('cancelCatalogSubmitBtn');
+const confirmCatalogSubmitBtn = document.getElementById('confirmCatalogSubmitBtn');
+const catalogAuthorVerifiedBox = document.getElementById('catalogAuthorVerifiedBox');
+const catalogAuthorUnverifiedBox = document.getElementById('catalogAuthorUnverifiedBox');
+const catalogAuthorVerifiedName = document.getElementById('catalogAuthorVerifiedName');
+const catalogAuthorVerifiedBadge = document.getElementById('catalogAuthorVerifiedBadge');
+const catalogAuthorUnlinkBtn = document.getElementById('catalogAuthorUnlinkBtn');
+const catalogAuthorRenameToggleBtn = document.getElementById('catalogAuthorRenameToggleBtn');
+const catalogAuthorRenameBox = document.getElementById('catalogAuthorRenameBox');
+const catalogAuthorRenameAlert = document.getElementById('catalogAuthorRenameAlert');
+const catalogAuthorRenameInput = document.getElementById('catalogAuthorRenameInput');
+const catalogAuthorRenameSaveBtn = document.getElementById('catalogAuthorRenameSaveBtn');
+const catalogAuthorRenameError = document.getElementById('catalogAuthorRenameError');
+const catalogVerifyDiscordBtn = document.getElementById('catalogVerifyDiscordBtn');
+const catalogVerifyStatusText = document.getElementById('catalogVerifyStatusText');
+
+let _oauthPollTimer = null;
+
+function stopOauthPolling() {
+    if (_oauthPollTimer) {
+        clearInterval(_oauthPollTimer);
+        _oauthPollTimer = null;
+    }
+}
+
+function getNameIssueMessage(reason) {
+    if (reason === 'reserved_name') {
+        return t('presetShare.nameIssueReserved') || 'Seu nome de exibição do Discord é reservado (ex.: nome do desenvolvedor/equipe). Escolha outro nome único para vincular à sua conta.';
+    }
+    if (reason === 'missing_display_name') {
+        return t('presetShare.nameIssueMissing') || 'Sua conta Discord não tem nome de exibição definido. Escolha um nome único aqui para vincular à sua conta (seu @usuário nunca é mostrado).';
+    }
+    if (reason === 'display_name_taken') {
+        return t('presetShare.nameIssueTaken') || 'Esse nome de exibição já está em uso por outra conta. Escolha outro nome único para vincular à sua conta.';
+    }
+    return '';
+}
+
+function renderCatalogAuthorState(author, oauthConfigured = true) {
+    if (author && author.displayName) {
+        const needsRename = Boolean(author.needsDisplayName);
+        if (catalogAuthorVerifiedBox) {
+            catalogAuthorVerifiedBox.style.display = 'flex';
+            catalogAuthorVerifiedBox.classList.toggle('needs-rename', needsRename);
+        }
+        if (catalogAuthorUnverifiedBox) catalogAuthorUnverifiedBox.style.display = 'none';
+        if (catalogAuthorVerifiedName) catalogAuthorVerifiedName.textContent = String(author.displayName).replace(/^@+/, '');
+        if (catalogAuthorVerifiedBadge) {
+            catalogAuthorVerifiedBadge.innerHTML = '';
+            if (author.isDeveloper) {
+                const b = document.createElement('span');
+                b.className = 'preset-badge-gold';
+                b.textContent = '★ DEV';
+                catalogAuthorVerifiedBadge.appendChild(b);
+            } else if (author.isVerified) {
+                const b = document.createElement('span');
+                b.className = 'preset-badge-verified';
+                b.textContent = '✓';
+                catalogAuthorVerifiedBadge.appendChild(b);
+            }
+        }
+        if (catalogAuthorRenameBox) {
+            catalogAuthorRenameBox.style.display = needsRename ? 'flex' : 'none';
+        }
+        if (catalogAuthorRenameAlert) {
+            const msg = needsRename ? getNameIssueMessage(author.nameIssueReason) : '';
+            catalogAuthorRenameAlert.textContent = msg;
+            catalogAuthorRenameAlert.style.display = msg ? 'block' : 'none';
+        }
+        if (catalogAuthorRenameError) {
+            catalogAuthorRenameError.textContent = '';
+            catalogAuthorRenameError.style.display = 'none';
+        }
+    } else {
+        if (catalogAuthorVerifiedBox) {
+            catalogAuthorVerifiedBox.style.display = 'none';
+            catalogAuthorVerifiedBox.classList.remove('needs-rename');
+        }
+        if (catalogAuthorUnverifiedBox) catalogAuthorUnverifiedBox.style.display = 'block';
+        if (catalogAuthorRenameBox) catalogAuthorRenameBox.style.display = 'none';
+        if (catalogVerifyDiscordBtn) {
+            catalogVerifyDiscordBtn.disabled = !oauthConfigured;
+            catalogVerifyDiscordBtn.title = oauthConfigured ? '' : (t('presetShare.oauthPendingHint') || 'Verification setup pending on server.');
+        }
+        if (catalogVerifyStatusText && !oauthConfigured) {
+            catalogVerifyStatusText.textContent = t('presetShare.oauthPendingHint') || 'Discord verification is being configured on the server. You can still publish without a verified badge.';
+        } else if (catalogVerifyStatusText) {
+            catalogVerifyStatusText.textContent = t('presetShare.verifyIdentityHint') || 'Optional. We never display your @username — only your unique display name.';
+        }
+    }
+}
+
+async function refreshCatalogAuthorStatus() {
+    const cached = appSettings?.authorProfile || null;
+    renderCatalogAuthorState(cached, true);
+    try {
+        const res = await ipcRenderer.invoke('author-oauth-status');
+        if (res && res.success) {
+            appSettings.authorProfile = res.author || null;
+            renderCatalogAuthorState(res.author || null, Boolean(res.oauthConfigured));
+        }
+    } catch (_) {}
+}
+
+document.getElementById('submitPublicPresetBtn')?.addEventListener('click', () => {
+    if (!Array.isArray(localPresets) || localPresets.length === 0) {
+        showToast('⚠️', t('presetShare.catalogNoPresets') || 'Save a preset in Custom Presence first!', 'warning');
+        return;
+    }
+    if (catalogSubmitSelect) {
+        catalogSubmitSelect.innerHTML = '';
+        localPresets.forEach((p, idx) => {
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            opt.textContent = p && p.name ? p.name : ('Preset ' + (idx + 1));
+            catalogSubmitSelect.appendChild(opt);
+        });
+    }
+    if (catalogSubmitNote) catalogSubmitNote.value = '';
+    if (catalogIncludeClientId) catalogIncludeClientId.checked = true;
+    updateCatalogClientIdPreview();
+    submitCatalogPresetModal?.classList.add('active');
+    refreshCatalogAuthorStatus();
+});
+
+catalogSubmitSelect?.addEventListener('change', updateCatalogClientIdPreview);
+catalogIncludeClientId?.addEventListener('change', updateCatalogClientIdPreview);
+
+catalogVerifyDiscordBtn?.addEventListener('click', async () => {
+    stopOauthPolling();
+    const res = await ipcRenderer.invoke('author-oauth-start');
+    if (!res || !res.success || !res.pair) {
+        showToast('❌', t('presetShare.oauthStartError') || 'Could not start Discord verification.', 'error');
+        return;
+    }
+    if (catalogVerifyStatusText) {
+        catalogVerifyStatusText.textContent = t('presetShare.oauthWaiting') || 'Complete verification in your browser...';
+    }
+    catalogVerifyDiscordBtn.disabled = true;
+    let attempts = 0;
+    _oauthPollTimer = setInterval(async () => {
+        attempts++;
+        if (attempts > 90) {
+            stopOauthPolling();
+            catalogVerifyDiscordBtn.disabled = false;
+            return;
+        }
+        const poll = await ipcRenderer.invoke('author-oauth-poll', res.pair);
+        if (poll && poll.verified && poll.author) {
+            stopOauthPolling();
+            appSettings.authorProfile = poll.author;
+            renderCatalogAuthorState(poll.author, true);
+            if (poll.author.needsDisplayName) {
+                showToast('⚠️', getNameIssueMessage(poll.author.nameIssueReason) || (t('presetShare.nameIssueReserved') || 'Choose a custom display name to link to your account.'), 'warning');
+                catalogAuthorRenameInput?.focus();
+            } else {
+                showToast('✅', t('presetShare.oauthSuccess') || 'Discord identity verified!', 'success');
+            }
+        } else if (poll && poll.expired) {
+            stopOauthPolling();
+            catalogVerifyDiscordBtn.disabled = false;
+            if (catalogVerifyStatusText) {
+                catalogVerifyStatusText.textContent = t('presetShare.oauthExpired') || 'Verification session expired. Try again.';
+            }
+        }
+    }, 2000);
+});
+
+catalogAuthorRenameToggleBtn?.addEventListener('click', () => {
+    if (!catalogAuthorRenameBox) return;
+    const isHidden = catalogAuthorRenameBox.style.display === 'none' || !catalogAuthorRenameBox.style.display;
+    catalogAuthorRenameBox.style.display = isHidden ? 'flex' : 'none';
+    if (catalogAuthorRenameError) {
+        catalogAuthorRenameError.textContent = '';
+        catalogAuthorRenameError.style.display = 'none';
+    }
+    if (isHidden) {
+        if (catalogAuthorRenameInput && appSettings?.authorProfile?.displayName && !appSettings.authorProfile.needsDisplayName) {
+            catalogAuthorRenameInput.value = String(appSettings.authorProfile.displayName).replace(/^@+/, '');
+        }
+        catalogAuthorRenameInput?.focus();
+    }
+});
+
+async function submitAuthorDisplayNameChange() {
+    const newName = (catalogAuthorRenameInput?.value || '').trim();
+    const showRenameErr = (msg) => {
+        if (catalogAuthorRenameError) {
+            catalogAuthorRenameError.textContent = msg;
+            catalogAuthorRenameError.style.display = 'block';
+        }
+    };
+    if (newName.length < 2) {
+        showRenameErr(t('presetShare.displayNameShortToast') || 'Digite pelo menos 2 caracteres.');
+        return;
+    }
+    if (newName.startsWith('@')) {
+        showRenameErr(t('presetShare.usernameForbiddenToast') || 'For privacy, you cannot use a Discord @username as your display name.');
+        return;
+    }
+    if (catalogAuthorRenameError) {
+        catalogAuthorRenameError.style.display = 'none';
+    }
+    const origText = catalogAuthorRenameSaveBtn?.textContent || '';
+    if (catalogAuthorRenameSaveBtn) {
+        catalogAuthorRenameSaveBtn.disabled = true;
+        catalogAuthorRenameSaveBtn.textContent = '...';
+    }
+    try {
+        const res = await ipcRenderer.invoke('author-set-display-name', newName);
+        if (!res || !res.success || !res.author) {
+            const errCode = res?.error || 'error';
+            if (errCode === 'username_forbidden') {
+                showRenameErr(t('presetShare.usernameForbiddenToast') || 'For privacy, you cannot use a Discord @username as your display name.');
+            } else if (errCode === 'reserved_name') {
+                showRenameErr(t('presetShare.reservedNameToast') || 'That display name is reserved.');
+            } else if (errCode === 'display_name_taken') {
+                showRenameErr(t('presetShare.displayNameTakenToast') || 'This display name is already claimed by another user.');
+            } else if (errCode === 'display_name_too_short') {
+                showRenameErr(t('presetShare.displayNameShortToast') || 'Digite pelo menos 2 caracteres.');
+            } else if (errCode === 'unsafe_content') {
+                showRenameErr(t('presetShare.blockedUnsafeToast') || 'Blocked for security: only clean text is allowed.');
+            } else {
+                showRenameErr((t('presetShare.renameErrorToast') || 'Não foi possível salvar o nome: {error}').replace('{error}', errCode));
+            }
+            return;
+        }
+        appSettings.authorProfile = res.author;
+        if (catalogAuthorRenameInput) catalogAuthorRenameInput.value = '';
+        renderCatalogAuthorState(res.author, true);
+        showToast('✅', t('presetShare.renameSuccessToast') || 'Nome de exibição atualizado e vinculado à sua conta!', 'success');
+        if (typeof uiPublicPresets !== 'undefined' && uiPublicPresets?.refreshCommunity) {
+            uiPublicPresets.refreshCommunity();
+        }
+    } finally {
+        if (catalogAuthorRenameSaveBtn) {
+            catalogAuthorRenameSaveBtn.disabled = false;
+            catalogAuthorRenameSaveBtn.textContent = origText;
+        }
+    }
+}
+
+catalogAuthorRenameSaveBtn?.addEventListener('click', submitAuthorDisplayNameChange);
+catalogAuthorRenameInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        submitAuthorDisplayNameChange();
+    }
+});
+
+catalogAuthorUnlinkBtn?.addEventListener('click', async () => {
+    await ipcRenderer.invoke('author-unlink');
+    appSettings.authorProfile = null;
+    refreshCatalogAuthorStatus();
+});
+
+const closeCatalogModal = () => {
+    stopOauthPolling();
+    submitCatalogPresetModal?.classList.remove('active');
+};
+
+cancelCatalogSubmitBtn?.addEventListener('click', closeCatalogModal);
+submitCatalogPresetModal?.addEventListener('click', (e) => {
+    if (e.target === submitCatalogPresetModal) closeCatalogModal();
+});
+
+confirmCatalogSubmitBtn?.addEventListener('click', async () => {
+    const idx = parseInt(catalogSubmitSelect?.value || '-1', 10);
+    const preset = Array.isArray(localPresets) ? localPresets[idx] : null;
+    if (!preset) {
+        showToast('⚠️', t('presetShare.catalogNoPresets') || 'Save a preset in Custom Presence first!', 'warning');
+        return;
+    }
+    const origText = confirmCatalogSubmitBtn.textContent;
+    confirmCatalogSubmitBtn.disabled = true;
+    confirmCatalogSubmitBtn.textContent = t('presetShare.sharing') || 'Sending...';
+    try {
+        const shouldIncludeCid = Boolean(catalogIncludeClientId?.checked);
+        const resolvedCid = shouldIncludeCid ? await resolvePresetDiscordClientId(preset) : '';
+        const preparedPreset = { ...preset, clientId: resolvedCid };
+        const result = await ipcRenderer.invoke('submit-catalog-preset', {
+            preset: preparedPreset,
+            includeClientId: shouldIncludeCid,
+            author: appSettings?.authorProfile ? '' : (catalogSubmitAuthor?.value || '').trim(),
+            note: (catalogSubmitNote?.value || '').trim()
+        });
+        if (!result || !result.success) {
+            const errCode = result?.error || 'error';
+            if (errCode === 'rate_limit') {
+                const hrs = result.retryAfterHours || 24;
+                showToast('⏳', (t('presetShare.rateLimitToast') || 'Daily limit reached (3/day). Try again in {hours}h.').replace('{hours}', String(hrs)), 'error');
+            } else if (['executable_link', 'blocked_domain', 'unsafe_content', 'non_https_url'].includes(errCode)) {
+                showToast('🛡️', t('presetShare.blockedUnsafeToast') || 'Blocked for security: only safe HTTPS links and clean text are allowed.', 'error');
+            } else if (errCode === 'username_forbidden') {
+                showToast('🛡️', t('presetShare.usernameForbiddenToast') || 'For privacy, you cannot use a Discord @username as your display name.', 'error');
+            } else if (errCode === 'reserved_name') {
+                showToast('🛡️', t('presetShare.reservedNameToast') || 'That display name is reserved.', 'error');
+            } else if (errCode === 'display_name_taken') {
+                showToast('⚠️', t('presetShare.displayNameTakenToast') || 'This display name is already claimed by another user.', 'warning');
+            } else if (errCode === 'duplicate_preset') {
+                showToast('⚠️', t('presetShare.duplicateToast') || 'This exact preset has already been published.', 'warning');
+            } else {
+                showToast('❌', (t('presetShare.catalogError') || 'Could not submit preset: {error}').replace('{error}', errCode), 'error');
+            }
+            return;
+        }
+        closeCatalogModal();
+        showToast('✅', t('presetShare.catalogSuccess') || 'Preset published in "Unverified" and sent for Official review!', 'success');
+        if (typeof uiPublicPresets !== 'undefined' && typeof uiPublicPresets.refreshCommunity === 'function') {
+            uiPublicPresets.refreshCommunity();
+        }
+    } catch (err) {
+        showToast('❌', (t('presetShare.catalogError') || 'Could not submit preset: {error}').replace('{error}', err.message || 'error'), 'error');
+    } finally {
+        confirmCatalogSubmitBtn.disabled = false;
+        confirmCatalogSubmitBtn.textContent = origText;
+    }
+});
+
+// GitHub Star Modal (shown once after 3 days of use)
+const githubStarModal = document.getElementById('githubStarModal');
+ipcRenderer.on('show-github-star-modal', () => {
+    githubStarModal?.classList.add('active');
+});
+
+document.getElementById('githubStarNowBtn')?.addEventListener('click', () => {
+    ipcRenderer.send('open-external-url', 'https://github.com/TheDroidBR/Solari');
+    ipcRenderer.send('save-app-settings', { starModalDismissed: true });
+    appSettings.starModalDismissed = true;
+    githubStarModal?.classList.remove('active');
+});
+
+document.getElementById('githubStarDiscordBtn')?.addEventListener('click', () => {
+    ipcRenderer.send('open-external-url', 'https://discord.gg/hR8nQZhDgf');
+    ipcRenderer.send('save-app-settings', { starModalRemindAt: Date.now() + (7 * 24 * 60 * 60 * 1000) });
+    githubStarModal?.classList.remove('active');
+});
+
+document.getElementById('githubStarLaterBtn')?.addEventListener('click', () => {
+    const snoozeUntil = Date.now() + (7 * 24 * 60 * 60 * 1000);
+    ipcRenderer.send('save-app-settings', { starModalRemindAt: snoozeUntil });
+    appSettings.starModalRemindAt = snoozeUntil;
+    githubStarModal?.classList.remove('active');
+});
+
+document.getElementById('githubStarDismissBtn')?.addEventListener('click', () => {
+    ipcRenderer.send('save-app-settings', { starModalDismissed: true });
+    appSettings.starModalDismissed = true;
+    githubStarModal?.classList.remove('active');
+});
+
+githubStarModal?.addEventListener('click', (e) => {
+    if (e.target === githubStarModal) {
+        const snoozeUntil = Date.now() + (7 * 24 * 60 * 60 * 1000);
+        ipcRenderer.send('save-app-settings', { starModalRemindAt: snoozeUntil });
+        appSettings.starModalRemindAt = snoozeUntil;
+        githubStarModal.classList.remove('active');
+    }
+});
+
 // Send Toast
 sendToastBtn?.addEventListener('click', () => {
     const message = toastMessageInput.value;
@@ -3642,6 +4251,9 @@ if (exitManualModeBtn) {
     // Listen for manual mode status from main process
     ipcRenderer.on('manual-mode-changed', (event, isActive) => {
         exitManualModeBtn.style.display = isActive ? 'inline-block' : 'none';
+        if (typeof uiContext !== 'undefined' && uiContext && typeof uiContext.setManualOverride === 'function') {
+            uiContext.setManualOverride(!!isActive);
+        }
     });
 }
 
@@ -7825,772 +8437,30 @@ function resetIdentityForm() {
 // QUICK SETUP WIZARD IMPLEMENTATION
 // ==========================================
 
-let wizardOverlay = document.getElementById('setupWizard');
-let wizardSlides = document.querySelectorAll('.wizard-slide');
-let wizardNextBtn = document.getElementById('wizardNextBtn');
-let wizardBackBtn = document.getElementById('wizardBackBtn');
-let stepDots = document.querySelectorAll('.step-dot');
-let currentWizardSlide = 1;
-const totalWizardSlides = 8;
-
-function updateMockupThemeStyle() {
-    try {
-        const mockup = document.getElementById('wizardDiscordMockup');
-        if (!mockup) return;
-        
-        // Clear any theme class
-        mockup.className = 'discord-mockup-card';
-        
-        // Get current active theme
-        const activeTheme = document.documentElement.getAttribute('data-theme') || 'default';
-        mockup.classList.add(`theme-${activeTheme}`);
-        
-        // Neon mode check
-        const isNeonActive = document.body.classList.contains('neon-mode');
-        if (isNeonActive) {
-            mockup.classList.add('neon-active');
-        }
-    } catch (e) {
-        console.error('[Solari] Error in updateMockupThemeStyle:', e);
-    }
-}
-
-function populateWizardSummary() {
-    try {
-        const summaryList = document.getElementById('wizardSummaryList');
-        if (!summaryList) return;
-        
-        summaryList.innerHTML = '';
-        
-        // 1. Language
-        const activeLangCard = document.querySelector('.lang-card.active');
-        const langName = activeLangCard ? activeLangCard.querySelector('span:not(.flag)').textContent : 'English';
-        const langFlag = activeLangCard ? activeLangCard.querySelector('.flag').textContent : '🇺🇸';
-        
-        // 2. Theme
-        const activeThemeCard = document.querySelector('.theme-card-premium.active');
-        const themeName = activeThemeCard ? activeThemeCard.querySelector('.theme-preview-label').textContent : 'Original';
-        const isNeon = document.getElementById('wizardNeonToggleBtn')?.classList.contains('active') ? ' (+ Neon)' : '';
-        
-        // 3. Settings Toggles
-        const toggles = [];
-        if (document.getElementById('wizardToggleStartWindows')?.checked) toggles.push(t('wizard.startWithWindows') || 'Start with Windows');
-        if (document.getElementById('wizardToggleStartMinimized')?.checked) toggles.push(t('wizard.startMinimized') || 'Start Minimized');
-        if (document.getElementById('wizardToggleMinimizeToTray')?.checked) toggles.push(t('wizard.minimizeToTray') || 'Minimize on Close');
-        if (document.getElementById('wizardToggleAutoUpdates')?.checked) toggles.push(t('wizard.autoUpdates') || 'Auto-Check Updates');
-        
-        // 4. Features Toggles
-        const features = [];
-        if (document.getElementById('wizardToggleManager')?.checked) features.push(t('wizard.pluginSolariManagerTitle') || 'Solari Manager');
-        if (document.getElementById('wizardToggleMotion')?.checked) features.push(t('wizard.pluginSolariMotionTitle') || 'Solari Motion');
-        if (document.getElementById('wizardToggleSpotify')?.checked) features.push(t('wizard.pluginSpotifySyncTitle') || 'Spotify Sync');
-        if (document.getElementById('wizardToggleMessageTools')?.checked) features.push(t('wizard.pluginSolariMessageToolsTitle') || 'Solari MessageTools');
-        if (document.getElementById('wizardTogglePlayer')?.checked) features.push(t('wizard.pluginSolariPlayerTitle') || 'Solari Player');
-        
-        // Build HTML
-        let html = `
-            <li><span class="summary-check">✓</span> <span><strong>${t('wizard.summaryLang') || 'Language'}:</strong> ${langFlag} ${langName}</span></li>
-            <li><span class="summary-check">✓</span> <span><strong>${t('wizard.summaryTheme') || 'Theme'}:</strong> 🎨 ${themeName}${isNeon}</span></li>
-        `;
-        
-        if (toggles.length > 0) {
-            html += `<li><span class="summary-check">✓</span> <span><strong>${t('wizard.summarySettings') || 'Settings'}:</strong> ${toggles.join(', ')}</span></li>`;
-        } else {
-            html += `<li><span class="summary-check">✓</span> <span><strong>${t('wizard.summarySettings') || 'Settings'}:</strong> Nenhuma</span></li>`;
-        }
-        
-        if (features.length > 0) {
-            html += `<li><span class="summary-check">✓</span> <span><strong>${t('wizard.summaryFeatures') || 'Features'}:</strong> ${features.join(', ')}</span></li>`;
-        } else {
-            html += `<li><span class="summary-check">✓</span> <span><strong>${t('wizard.summaryFeatures') || 'Features'}:</strong> Nenhuma</span></li>`;
-        }
-        
-        summaryList.innerHTML = html;
-    } catch (e) {
-        console.error('[Solari] Error in populateWizardSummary:', e);
-    }
-}
+// ===== SETUP WIZARD V2 (extracted to module) =====
+const uiSetupWizard = require('./modules/ui-setup-wizard');
+uiSetupWizard.init({
+    ipcRenderer,
+    t,
+    initI18n,
+    updateUILanguage,
+    handleGlobalLanguageChange,
+    applyTranslations,
+    setTheme,
+    showToast
+});
 
 function showSetupWizard() {
-    try {
-        // Re-query in case DOM elements were loaded dynamically or not ready initially
-        if (!wizardOverlay) wizardOverlay = document.getElementById('setupWizard');
-        if (!wizardSlides || wizardSlides.length === 0) wizardSlides = document.querySelectorAll('.wizard-slide');
-        if (!wizardNextBtn) wizardNextBtn = document.getElementById('wizardNextBtn');
-        if (!wizardBackBtn) wizardBackBtn = document.getElementById('wizardBackBtn');
-        if (!stepDots || stepDots.length === 0) stepDots = document.querySelectorAll('.step-dot');
-
-        if (!wizardOverlay) {
-            console.error('[Solari] wizardOverlay element is null!');
-            showToast('❌', 'Contêiner do assistente não encontrado!', 'error');
-            return;
-        }
-
-        wizardOverlay.style.display = 'flex';
-        wizardOverlay.style.opacity = '1';
-
-        // Sync wizard checkboxes with current actual app settings
-        if (typeof appSettings !== 'undefined') {
-            const tw = document.getElementById('wizardToggleStartWindows');
-            if (tw) tw.checked = appSettings.startWithWindows || false;
-
-            const tm = document.getElementById('wizardToggleStartMinimized');
-            if (tm) tm.checked = appSettings.startMinimized || false;
-
-            const tc = document.getElementById('wizardToggleMinimizeToTray');
-            if (tc) tc.checked = appSettings.closeToTray || false;
-
-            const ta = document.getElementById('wizardToggleAutoUpdates');
-            if (ta) ta.checked = appSettings.autoCheckAppUpdates || false;
-        }
-
-        // Sync plugins
-        const ts = document.getElementById('wizardToggleSmartAfk');
-        if (ts && typeof smartAfkConnected !== 'undefined') ts.checked = smartAfkConnected;
-        const tsp = document.getElementById('wizardToggleSpotify');
-        if (tsp && typeof spotifyConnected !== 'undefined') tsp.checked = spotifyConnected;
-
-        // Sync Client ID Setup Page initial highlight
-        const currentId = document.getElementById('wizardClientId');
-        const publicIdCards = document.querySelectorAll('.public-id-card');
-        const customContainer = document.getElementById('wizardCustomIdContainer');
-        
-        if (currentId && customContainer) {
-            const savedId = typeof appSettings !== 'undefined' ? (appSettings.clientId || '') : '';
-            currentId.value = savedId;
-            
-            let foundPublic = false;
-            if (publicIdCards) {
-                publicIdCards.forEach(card => {
-                    card.classList.remove('active');
-                    if (card.dataset.publicId === savedId && savedId !== '') {
-                        card.classList.add('active');
-                        foundPublic = true;
-                    }
-                });
-            }
-            
-            if (foundPublic) {
-                customContainer.classList.remove('active');
-                currentId.disabled = true;
-                currentId.style.opacity = '0.5';
-            } else {
-                if (publicIdCards) {
-                    const customCard = Array.from(publicIdCards).find(c => c.dataset.publicId === 'custom');
-                    if (customCard) customCard.classList.add('active');
-                }
-                customContainer.classList.add('active');
-                currentId.disabled = false;
-                currentId.style.opacity = '1';
-            }
-        }
-
-        // Neon Toggle status check
-        const wizardNeonToggleBtn = document.getElementById('wizardNeonToggleBtn');
-        if (wizardNeonToggleBtn) {
-            const isNeonActive = document.body.classList.contains('neon-mode');
-            wizardNeonToggleBtn.classList.toggle('active', isNeonActive);
-        }
-
-        // Sync Premium Theme active status check
-        const activeTheme = document.documentElement.getAttribute('data-theme') || 'default';
-        const themeCards = document.querySelectorAll('.theme-card-premium:not(.neon-toggle-premium)');
-        if (themeCards) {
-            themeCards.forEach(card => {
-                card.classList.toggle('active', card.dataset.themePreview === activeTheme);
-            });
-        }
-
-        currentWizardSlide = 1;
-        updateWizardUI();
-        updateMockupThemeStyle();
-
-        // Premium: Auto-detect language (Support 20 languages)
-        const userLang = navigator.language.split('-')[0].toLowerCase();
-        const map = {
-            'pt': 'pt-BR', 'es': 'es', 'fr': 'fr', 'de': 'de', 'it': 'it',
-            'ja': 'ja', 'ko': 'ko', 'ru': 'ru', 'zh': 'zh-CN', 'tr': 'tr',
-            'pl': 'pl', 'nl': 'nl', 'sv': 'sv-SE', 'vi': 'vi', 'th': 'th',
-            'id': 'id', 'he': 'he', 'hi': 'hi', 'bn': 'bn'
-        };
-
-        if (map[userLang]) {
-            setWizardLanguage(map[userLang]);
-        } else {
-            setWizardLanguage('en');
-        }
-    } catch (e) {
-        console.error('[Solari] Error in showSetupWizard:', e);
-        showToast('❌', 'Erro no assistente: ' + e.message, 'error');
-    }
+    uiSetupWizard.show();
 }
 
-// ==========================================
-// DEVTOOLS SHORTCUT LISTENER
-// ==========================================
+// DevTools shortcut listener (Ctrl+Shift+I)
 document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'i') {
         e.preventDefault();
         ipcRenderer.send('toggle-devtools');
     }
 });
-
-function updateWizardUI() {
-    try {
-        if (!wizardOverlay) {
-            wizardOverlay = document.getElementById('setupWizard');
-            if (!wizardOverlay) return;
-        }
-
-        // Remove previous background gradient classes
-        for (let i = 1; i <= totalWizardSlides; i++) {
-            wizardOverlay.classList.remove(`gradient-slide-${i}`);
-        }
-        // Add current slide gradient
-        wizardOverlay.classList.add(`gradient-slide-${currentWizardSlide}`);
-
-        // Update Slides
-        if (!wizardSlides || wizardSlides.length === 0) {
-            wizardSlides = document.querySelectorAll('.wizard-slide');
-        }
-        if (wizardSlides) {
-            wizardSlides.forEach(slide => {
-                const slideNum = parseInt(slide.dataset.slide);
-                slide.classList.remove('active', 'exit-left');
-
-                if (slideNum === currentWizardSlide) {
-                    slide.classList.add('active');
-                    applyTranslations();
-                } else if (slideNum < currentWizardSlide) {
-                    slide.classList.add('exit-left');
-                }
-            });
-        }
-
-        // Update Stepper Progress track & badges
-        const progressPercent = ((currentWizardSlide - 1) / (totalWizardSlides - 1)) * 100;
-        const progressTrack = document.getElementById('stepperProgress');
-        if (progressTrack) {
-            progressTrack.style.width = `${progressPercent}%`;
-        }
-        
-        const stepBadges = document.querySelectorAll('.step-badge');
-        if (stepBadges) {
-            stepBadges.forEach(badge => {
-                const stepNum = parseInt(badge.dataset.step);
-                badge.classList.remove('active', 'completed');
-                if (stepNum === currentWizardSlide) {
-                    badge.classList.add('active');
-                } else if (stepNum < currentWizardSlide) {
-                    badge.classList.add('completed');
-                }
-            });
-        }
-
-        // Update Controls
-        if (!wizardBackBtn) wizardBackBtn = document.getElementById('wizardBackBtn');
-        if (wizardBackBtn) {
-            if (currentWizardSlide === 1) {
-                wizardBackBtn.style.display = 'none';
-            } else {
-                wizardBackBtn.style.display = 'inline-block';
-            }
-        }
-
-        if (!wizardNextBtn) wizardNextBtn = document.getElementById('wizardNextBtn');
-        if (wizardNextBtn) {
-            if (currentWizardSlide === totalWizardSlides) {
-                const startText = t('wizard.start') || 'Start Solari!';
-                wizardNextBtn.textContent = startText;
-
-                // Trigger dynamic summary populate
-                populateWizardSummary();
-
-                // Trigger initial confetti on last slide
-                if (uiWizard && typeof uiWizard.confetti === 'function') {
-                    uiWizard.confetti();
-                }
-            } else {
-                const nextText = t('wizard.next') || 'Next';
-                wizardNextBtn.textContent = nextText;
-            }
-        }
-
-        // Toggle Preview Mode for Theme Slide (Slide 2)
-        if (currentWizardSlide === 2) {
-            wizardOverlay.classList.add('preview-mode');
-            updateMockupThemeStyle();
-        } else {
-            wizardOverlay.classList.remove('preview-mode');
-
-            // Check BetterDiscord status if slide 6
-            if (currentWizardSlide === 6) {
-                checkWizardBdStatus();
-            }
-
-            // RESET DRAG POSITIONING if user moved it
-            const wizardContainer = document.querySelector('.wizard-containerglass');
-            if (wizardContainer) {
-                wizardContainer.style.position = '';
-                wizardContainer.style.left = '';
-                wizardContainer.style.top = '';
-                wizardContainer.style.margin = '';
-                wizardContainer.style.transform = '';
-                wizardContainer.style.cursor = ''; // Reset cursor
-            }
-        }
-    } catch (e) {
-        console.error('[Solari] Error in updateWizardUI:', e);
-    }
-}
-
-function nextWizardSlide() {
-    if (currentWizardSlide < totalWizardSlides) {
-        currentWizardSlide++;
-        updateWizardUI();
-    } else {
-        finishWizard();
-    }
-}
-
-function prevWizardSlide() {
-    if (currentWizardSlide > 1) {
-        currentWizardSlide--;
-        updateWizardUI();
-    }
-}
-
-function finishWizard() {
-    // Save Client ID
-    const currentIdInput = document.getElementById('wizardClientId');
-    if (currentIdInput) {
-        ipcRenderer.send('set-setting', 'clientId', currentIdInput.value.trim());
-    }
-
-    // Save all explicitly toggled settings from Slide 4 and Slide 6 to ensure defaults hold
-    const toggleStartWindows = document.getElementById('wizardToggleStartWindows');
-    if (toggleStartWindows) ipcRenderer.send('set-setting', 'startWithWindows', toggleStartWindows.checked);
-
-    const toggleStartMinimized = document.getElementById('wizardToggleStartMinimized');
-    if (toggleStartMinimized) ipcRenderer.send('set-setting', 'startMinimized', toggleStartMinimized.checked);
-
-    const toggleMinimizeToTray = document.getElementById('wizardToggleMinimizeToTray');
-    if (toggleMinimizeToTray) ipcRenderer.send('set-setting', 'minimizeToTray', toggleMinimizeToTray.checked);
-
-    const toggleAutoUpdates = document.getElementById('wizardToggleAutoUpdates');
-    if (toggleAutoUpdates) ipcRenderer.send('set-setting', 'autoCheckAppUpdates', toggleAutoUpdates.checked);
-
-    const toggleManager = document.getElementById('wizardToggleManager');
-    if (toggleManager) ipcRenderer.invoke('bd:toggle-plugin', { pluginName: 'SolariManager', enabled: toggleManager.checked }).catch(() => {});
-
-    const toggleMotion = document.getElementById('wizardToggleMotion');
-    if (toggleMotion) ipcRenderer.invoke('bd:toggle-plugin', { pluginName: 'SolariMotion', enabled: toggleMotion.checked }).catch(() => {});
-
-    const toggleSpotify = document.getElementById('wizardToggleSpotify');
-    if (toggleSpotify) ipcRenderer.invoke('bd:toggle-plugin', { pluginName: 'SpotifySync', enabled: toggleSpotify.checked }).catch(() => {});
-
-    const toggleMessageTools = document.getElementById('wizardToggleMessageTools');
-    if (toggleMessageTools) ipcRenderer.invoke('bd:toggle-plugin', { pluginName: 'SolariMessageTools', enabled: toggleMessageTools.checked }).catch(() => {});
-
-    const togglePlayer = document.getElementById('wizardTogglePlayer');
-    if (togglePlayer) ipcRenderer.invoke('bd:toggle-plugin', { pluginName: 'SolariPlayer', enabled: togglePlayer.checked }).catch(() => {});
-
-    // Save completion state
-    ipcRenderer.send('complete-setup');
-
-    // Force UI refresh locally to reflect wizard choices in Settings Tab
-    setTimeout(() => {
-        ipcRenderer.send('get-data');
-    }, 100);
-
-    // Trigger launching animation on the rocket
-    const rocket = document.getElementById('wizardRocket');
-    if (rocket) {
-        rocket.classList.add('launching');
-        
-        // Continuously fire confetti bursts during launch
-        let burstsCount = 0;
-        const burstInterval = setInterval(() => {
-            if (typeof uiWizard !== 'undefined') uiWizard.confetti();
-            burstsCount++;
-            if (burstsCount >= 3) clearInterval(burstInterval);
-        }, 200);
-    }
-
-    // Fade out with delay to let rocket launch
-    setTimeout(() => {
-        wizardOverlay.style.transition = 'opacity 0.5s';
-        wizardOverlay.style.opacity = '0';
-        setTimeout(() => {
-            wizardOverlay.style.display = 'none';
-            wizardOverlay.style.opacity = '1'; // Reset for next time
-            if (rocket) rocket.classList.remove('launching'); // Reset rocket class
-        }, 500);
-    }, 800);
-}
-
-// Wizard Event Listeners
-if (wizardNextBtn) wizardNextBtn?.addEventListener('click', nextWizardSlide);
-if (wizardBackBtn) wizardBackBtn?.addEventListener('click', prevWizardSlide);
-
-// Step 1: Language
-document.querySelectorAll('.lang-card').forEach(card => {
-    card?.addEventListener('mousemove', e => {
-        const rect = card.getBoundingClientRect();
-        const x = ((e.clientX - rect.left) / rect.width) * 100;
-        const y = ((e.clientY - rect.top) / rect.height) * 100;
-        card.style.setProperty('--mouse-x', `${x}%`);
-        card.style.setProperty('--mouse-y', `${y}%`);
-    });
-
-    card?.addEventListener('click', () => {
-        setWizardLanguage(card.dataset.lang);
-    });
-});
-
-function setWizardLanguage(code) {
-    document.querySelectorAll('.lang-card').forEach(c => {
-        c.classList.toggle('active', c.dataset.lang === code);
-    });
-
-    initI18n(code).then(() => {
-        updateUILanguage();
-        updateWizardUI();
-        handleGlobalLanguageChange(code);
-        ipcRenderer.send('save-language', code);
-    });
-}
-
-// Step 2: Themes Click handler (Premium Grid)
-document.querySelectorAll('.theme-card-premium:not(.neon-toggle-premium)').forEach(card => {
-    card?.addEventListener('click', () => {
-        document.querySelectorAll('.theme-card-premium:not(.neon-toggle-premium)').forEach(c => c.classList.remove('active'));
-        card.classList.add('active');
-        
-        const theme = card.dataset.themePreview;
-        setTheme(theme);
-        updateMockupThemeStyle();
-    });
-});
-
-// Neon toggle button in wizard
-const wizardNeonToggleBtn = document.getElementById('wizardNeonToggleBtn');
-if (wizardNeonToggleBtn) {
-    wizardNeonToggleBtn.addEventListener('click', () => {
-        wizardNeonToggleBtn.classList.toggle('active');
-        const neonToggle = document.getElementById('neonToggle');
-        if (neonToggle) {
-            neonToggle.checked = wizardNeonToggleBtn.classList.contains('active');
-            neonToggle.dispatchEvent(new Event('change'));
-        }
-        updateMockupThemeStyle();
-    });
-}
-
-// Step 5: Public Client ID selectors
-document.querySelectorAll('.public-id-card').forEach(card => {
-    card?.addEventListener('click', () => {
-        document.querySelectorAll('.public-id-card').forEach(c => c.classList.remove('active'));
-        card.classList.add('active');
-        
-        const selectedId = card.dataset.publicId;
-        const customContainer = document.getElementById('wizardCustomIdContainer');
-        const input = document.getElementById('wizardClientId');
-        
-        if (selectedId === 'custom') {
-            customContainer.classList.add('active');
-            input.disabled = false;
-            input.style.opacity = '1';
-            input.value = '';
-            input.focus();
-        } else {
-            customContainer.classList.remove('active');
-            input.value = selectedId;
-            input.disabled = true;
-            input.style.opacity = '0.5';
-        }
-    });
-});
-
-// Step 5: Client ID Helper Link
-const wizardPortalLink = document.getElementById('wizardPortalLink');
-if (wizardPortalLink) {
-    wizardPortalLink?.addEventListener('click', (e) => {
-        e.preventDefault();
-        ipcRenderer.send('open-external-url', 'https://discord.com/developers/applications');
-    });
-}
-
-// Step 6: Plugins Auto-Download Logic
-const WIZARD_PLUGINS = {
-    'manager': {
-        fileName: 'SolariManager.plugin.js',
-        url: 'https://raw.githubusercontent.com/TheDroidBR/Solari/main/plugins/SolariManager.plugin.js',
-        toggleId: 'wizardToggleManager'
-    },
-    'motion': {
-        fileName: 'SolariMotion.plugin.js',
-        url: 'https://raw.githubusercontent.com/TheDroidBR/Solari/main/plugins/SolariMotion.plugin.js',
-        toggleId: 'wizardToggleMotion'
-    },
-    'spotify': {
-        fileName: 'SpotifySync.plugin.js',
-        url: 'https://raw.githubusercontent.com/TheDroidBR/Solari/main/plugins/SpotifySync.plugin.js',
-        toggleId: 'wizardToggleSpotify'
-    },
-    'messageTools': {
-        fileName: 'SolariMessageTools.plugin.js',
-        url: 'https://raw.githubusercontent.com/TheDroidBR/Solari/main/plugins/SolariMessageTools.plugin.js',
-        toggleId: 'wizardToggleMessageTools'
-    },
-    'player': {
-        fileName: 'SolariPlayer.plugin.js',
-        url: 'https://raw.githubusercontent.com/TheDroidBR/Solari/main/plugins/SolariPlayer.plugin.js',
-        toggleId: 'wizardTogglePlayer'
-    }
-};
-
-async function checkWizardBdStatus() {
-    const badge = document.getElementById('wizardBdStatusBadge');
-    const actionBtn = document.getElementById('wizardBdActionBtn');
-    const uninstallBtn = document.getElementById('wizardBdUninstallBtn');
-    if (!badge || !actionBtn) return;
-
-    try {
-        badge.className = 'wizard-bd-status-badge status-loading';
-        badge.textContent = t('wizard.bdStatusDetecting') || 'Detectando...';
-        
-        const result = await ipcRenderer.invoke('plugin:check-bd');
-        const status = result?.status || 'not_installed';
-        const version = result?.bdVersion || '';
-
-        // Remove status classes
-        badge.classList.remove('status-loading', 'status-ok', 'status-missing', 'status-broken');
-
-        const btnLabel = actionBtn.querySelector('.btn-label');
-
-        if (status === 'ok') {
-            actionBtn.disabled = false;
-            badge.classList.add('status-ok');
-            badge.textContent = `${t('wizard.bdStatusInstalled') || 'Instalado e Ativo'} ${version ? `(v${version})` : ''}`;
-            
-            if (btnLabel) {
-                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnReinstall');
-                btnLabel.textContent = t('wizard.bdBtnReinstall') || 'Reinstalar / Reparar';
-            }
-            if (uninstallBtn) uninstallBtn.classList.remove('hidden');
-        } else if (status === 'phoenix') {
-            badge.classList.add('status-broken');
-            badge.textContent = t('wizard.bdStatusPhoenix') || 'Discord Phoenix (Sem BD)';
-            actionBtn.disabled = true;
-            if (btnLabel) {
-                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnPhoenix');
-                btnLabel.textContent = t('wizard.bdBtnPhoenix') || 'Indisponível no Phoenix';
-            }
-            if (uninstallBtn) uninstallBtn.classList.add('hidden');
-        } else if (status === 'broken' || status === 'incompatible' || status === 'incompatible_update') {
-            actionBtn.disabled = false;
-            badge.classList.add('status-broken');
-            badge.textContent = t('wizard.bdStatusBroken') || 'Danificado / Incompatível';
-            
-            if (btnLabel) {
-                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnRepair');
-                btnLabel.textContent = t('wizard.bdBtnRepair') || 'Reparar BetterDiscord';
-            }
-            if (uninstallBtn) uninstallBtn.classList.add('hidden');
-        } else if (status === 'uninstalling') {
-            badge.classList.add('status-loading');
-            badge.textContent = t('wizard.bdStatusUninstalling') || 'Desinstalando...';
-            if (uninstallBtn) uninstallBtn.classList.add('hidden');
-        } else if (status === 'pending_update' || status === 'outdated') {
-            actionBtn.disabled = false;
-            badge.classList.add('status-broken');
-            badge.textContent = t('wizard.bdStatusOutdated') || 'Atualização Pendente';
-            
-            if (btnLabel) {
-                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnUpdate');
-                btnLabel.textContent = t('wizard.bdBtnUpdate') || 'Atualizar BetterDiscord';
-            }
-            if (uninstallBtn) uninstallBtn.classList.remove('hidden');
-        } else {
-            // not_installed or fallback
-            actionBtn.disabled = false;
-            badge.classList.add('status-missing');
-            badge.textContent = t('wizard.bdStatusNotInstalled') || 'Não Instalado ❌';
-            
-            if (btnLabel) {
-                btnLabel.setAttribute('data-i18n', 'wizard.bdBtnInstall');
-                btnLabel.textContent = t('wizard.bdBtnInstall') || 'Instalar BetterDiscord';
-            }
-            if (uninstallBtn) uninstallBtn.classList.add('hidden');
-        }
-
-        // Toggle state of plugins toggles based on BD status
-        const isBDInstalled = (status === 'ok' || status === 'pending_update' || status === 'outdated');
-        
-        for (const [key, config] of Object.entries(WIZARD_PLUGINS)) {
-            const toggle = document.getElementById(config.toggleId);
-            if (toggle) {
-                toggle.disabled = !isBDInstalled;
-                const item = toggle.closest('.plugin-toggle-item');
-                if (item) {
-                    if (!isBDInstalled) {
-                        item.style.opacity = '0.4';
-                        item.style.pointerEvents = 'none';
-                        toggle.checked = false;
-                    } else {
-                        item.style.opacity = '1';
-                        item.style.pointerEvents = 'auto';
-                        
-                        // Sync with actual installed state
-                        const isInstalled = await ipcRenderer.invoke('plugin:check-installed', config.fileName);
-                        toggle.checked = isInstalled;
-                    }
-                }
-            }
-        }
-    } catch (err) {
-        console.error('[Wizard] Error checking BD status:', err);
-        badge.className = 'wizard-bd-status-badge status-broken';
-        badge.textContent = 'Erro de Verificação';
-    }
-}
-
-async function handleWizardPluginToggle(key, isChecked) {
-    const config = WIZARD_PLUGINS[key];
-    if (!config) return;
-    const toggle = document.getElementById(config.toggleId);
-    if (!toggle) return;
-
-    if (isChecked) {
-        const isInstalled = await ipcRenderer.invoke('plugin:check-installed', config.fileName);
-
-        if (!isInstalled) {
-            toggle.disabled = true;
-
-            const result = await ipcRenderer.invoke('plugin:download', {
-                url: config.url,
-                fileName: config.fileName
-            });
-
-            if (result && result.success) {
-                showToast('🚀', t('wizard.pluginEnabled'), 'success');
-            } else {
-                showToast('❌', t('wizard.pluginError'), 'error');
-                toggle.checked = false;
-            }
-            toggle.disabled = false;
-        }
-    } else {
-        const isInstalled = await ipcRenderer.invoke('plugin:check-installed', config.fileName);
-        if (isInstalled) {
-            toggle.disabled = true;
-            const result = await ipcRenderer.invoke('plugin:delete', config.fileName);
-            if (result && result.success) {
-                showToast('🗑️', t('wizard.pluginDisabled'), 'success');
-            } else {
-                showToast('❌', t('wizard.pluginError'), 'error');
-                toggle.checked = true;
-            }
-            toggle.disabled = false;
-        }
-    }
-}
-
-// Multi-toggle handling for Slide 4 (Behavior)
-document.getElementById('wizardToggleStartWindows')?.addEventListener('change', (e) => {
-    ipcRenderer.send('set-setting', 'startWithWindows', e.target.checked);
-});
-document.getElementById('wizardToggleStartMinimized')?.addEventListener('change', (e) => {
-    ipcRenderer.send('set-setting', 'startMinimized', e.target.checked);
-});
-document.getElementById('wizardToggleMinimizeToTray')?.addEventListener('change', (e) => {
-    ipcRenderer.send('set-setting', 'minimizeToTray', e.target.checked);
-});
-document.getElementById('wizardToggleAutoUpdates')?.addEventListener('change', (e) => {
-    ipcRenderer.send('set-setting', 'autoCheckAppUpdates', e.target.checked);
-});
-
-document.getElementById('wizardToggleManager')?.addEventListener('change', (e) => handleWizardPluginToggle('manager', e.target.checked));
-document.getElementById('wizardToggleMotion')?.addEventListener('change', (e) => handleWizardPluginToggle('motion', e.target.checked));
-document.getElementById('wizardToggleSpotify')?.addEventListener('change', (e) => handleWizardPluginToggle('spotify', e.target.checked));
-document.getElementById('wizardToggleMessageTools')?.addEventListener('change', (e) => handleWizardPluginToggle('messageTools', e.target.checked));
-document.getElementById('wizardTogglePlayer')?.addEventListener('change', (e) => handleWizardPluginToggle('player', e.target.checked));
-
-document.getElementById('wizardExtensionDownloadBtn')?.addEventListener('click', () => {
-    ipcRenderer.send('open-external-url', 'https://solarirpc.com/extension');
-});
-
-// BetterDiscord install/uninstall listeners inside the Wizard
-const wizardBdActionBtn = document.getElementById('wizardBdActionBtn');
-const wizardBdUninstallBtn = document.getElementById('wizardBdUninstallBtn');
-
-if (wizardBdActionBtn) {
-    wizardBdActionBtn.addEventListener('click', async () => {
-        const btnLabel = wizardBdActionBtn.querySelector('.btn-label');
-        const spinner = wizardBdActionBtn.querySelector('.btn-spinner');
-        
-        wizardBdActionBtn.disabled = true;
-        if (spinner) spinner.classList.remove('hidden');
-        if (btnLabel) btnLabel.textContent = t('wizard.bdBtnInstalling') || 'Processando...';
-
-        try {
-            const statusResult = await ipcRenderer.invoke('plugin:check-bd');
-            const status = statusResult?.status || 'not_installed';
-            
-            let result;
-            if (status === 'ok' || status === 'broken' || status === 'incompatible' || status === 'incompatible_update' || status === 'pending_update' || status === 'outdated') {
-                result = await ipcRenderer.invoke('plugin:install-bd');
-            } else {
-                result = await ipcRenderer.invoke('plugin:install-bd');
-            }
-
-            if (result && result.success) {
-                showToast('✅', t('pluginStore.bdSuccess') || 'BetterDiscord instalado com sucesso!', 'success');
-            } else {
-                showToast('❌', `Erro: ${result?.error || 'Falha'}`, 'error');
-            }
-        } catch (e) {
-            showToast('❌', `Erro: ${e.message}`, 'error');
-        }
-
-        if (spinner) spinner.classList.add('hidden');
-        wizardBdActionBtn.disabled = false;
-        
-        // Re-check status
-        checkWizardBdStatus();
-    });
-}
-
-if (wizardBdUninstallBtn) {
-    wizardBdUninstallBtn.addEventListener('click', async () => {
-        wizardBdUninstallBtn.disabled = true;
-
-        try {
-            const result = await ipcRenderer.invoke('plugin:uninstall-bd');
-            if (result && result.success) {
-                showToast('✅', 'BetterDiscord desinstalado com sucesso!', 'success');
-            } else {
-                showToast('❌', `Erro: ${result?.error || 'Falha'}`, 'error');
-            }
-        } catch (e) {
-            showToast('❌', `Erro: ${e.message}`, 'error');
-        }
-
-        wizardBdUninstallBtn.disabled = false;
-        // Re-check status
-        checkWizardBdStatus();
-    });
-}
-
-// --- CONFETTI + WIZARD DRAG (extracted to module) ---
-const uiWizard = require('./modules/ui-wizard');
-uiWizard.init();
-
-
-// (wizard drag listeners registered in uiWizard.init() below)
-
-
 
 // ===== CHANGELOG MODAL (extracted to module) =====
 const uiChangelog = require('./modules/ui-changelog');
@@ -8846,7 +8716,6 @@ const uiContext = require('./modules/ui-context');
 
 // ===== LATE INIT (after all modules are defined) =====
 (function lateInit() {
-    uiWizard.init();
     uiUpdater.init();
     uiHardware.init();
     uiValidator.init();
@@ -9133,7 +9002,12 @@ uiPublicPresets.init({
     getIdentities: () => identities,
     setIdentities: (val) => { identities = val; },
     getDiscordAppName: () => discordAppName,
-    setDiscordAppName: (val) => { discordAppName = val; }
+    setDiscordAppName: (val) => { discordAppName = val; },
+    getAppSettings: () => appSettings,
+    saveAppSettings: (patch) => {
+        appSettings = { ...appSettings, ...patch };
+        ipcRenderer.send('save-app-settings', patch);
+    }
 });
 
 // Listen to community presets updates to keep Client ID dropdown dynamic in real-time

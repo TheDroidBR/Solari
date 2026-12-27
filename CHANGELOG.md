@@ -1,3 +1,40 @@
+## [2.2.0] - 2026-12-27
+**UPDATE 2.2.0: SETUP WIZARD v2, COMMUNITY PRESETS WITH DISCORD VERIFICATION, CLIENT ID SHARING, MODERN FILTER BAR & PUBLIC PRESET ACTIVATION FIX**
+
+---
+
+## ✨ New Features
+*   **Setup Wizard v2 (3-Step Fast Onboarding)**: Replaced the legacy 8-slide wizard with a streamlined, zero-clutter 3-step onboarding flow (`ui-setup-wizard.js`):
+    *   *Step 1 — First Status in 1 Click*: Starter presets (Valorant, Minecraft, VS Code, Spotify, YouTube) with live Discord preview card, optional custom Client ID accordion, and quick theme/neon chips.
+    *   *Step 2 — Smart Defaults & Extensions*: Consolidated toggles for Windows startup, close-to-tray, and Auto-Detect, live Solari Media extension detection, and an adaptive BetterDiscord pack strip (shown only when BetterDiscord is installed).
+    *   *Step 3 — Atomic Completion*: Summary pills, live Discord connection badge, and single-IPC `complete-setup-batch` activation.
+*   **Community Presets & Hardened Public Publishing**:
+    *   *Direct In-App Submission*: Submit saved presets straight to the community catalog with a 3-presets-per-day anti-abuse limit and strict HTTPS/URL sanitization.
+    *   *Opt-In Unverified Community Presets*: Newly submitted presets appear under **Unverified** and stay hidden by default behind a written safety warning acknowledgment modal; admins can review and promote entries to **Official**.
+    *   *Verified Discord Author Badges*: Discord OAuth2 identity linking displays **only** the user's Discord display name (never raw usernames or `@` handles) with a verified checkmark badge — and a golden `★ DEV` badge for the official Solari developer.
+    *   *Reserved / Colliding Display Name Flow*: Shows a clear warning and an in-app **Change Display Name** editor bound to the verified Discord identity (`author-set-display-name`) when a Discord display name is missing, reserved, or already taken.
+    *   *Quick Share & Engagement*: Quick preset sharing flow plus community install, like, and report actions.
+*   **Optional Client ID Sharing & Filtering**:
+    *   *Safe Client ID Sharing*: Included by default when sharing or submitting a preset (with preview and a note clarifying that Discord Developer Portal Client IDs are completely safe to share). Automatically resolves local `identity_...` references to numeric Discord Snowflakes on export and maps them back on import.
+    *   *Client ID Filter & Card Chips*: Filter Public Presets by **All / With Client ID / Without Client ID**, search directly by Client ID, and see clear `With Client ID` / `No Client ID` badges on each card.
+*   **GitHub Star Prompt**: Non-intrusive modal inviting satisfied users to star the repository after 3 days of active usage (with dismiss and remind-later options).
+*   **Retention-Friendly First-Run Defaults**: Enabled `startWithWindows`, `startMinimized`, and `closeToTray` by default for new installations.
+
+## ⚡ General Changes
+*   **Modernized Public Presets Filter Bar**: Redesigned the catalog toolbar with an integrated SVG search bar, prominent **Submit Preset** CTA button, clickable category pills (`All`, `Playing`, `Watching`, `Listening`, `Competing`), styled dark dropdowns with custom chevrons (eliminating the duplicate "All" labels), and a refined non-uppercase unverified toggle bar.
+*   **Catalog Deduplication**: Updated hybrid catalog merging to deduplicate by full preset content instead of only `clientId|name`, allowing multiple distinct presets for the same game to coexist.
+*   **Full 4-Language Localization**: Added and updated Setup Wizard v2, Community Presets, verified author renaming, and Client ID filter strings across `pt-BR`, `en`, `es`, and `de`.
+
+## 🐛 Bug Fixes
+*   **Fixed Public Presets `Activate Status` Not Updating Discord**: Normalized `handleApplyPreset()` to send the exact schema expected by Discord RPC (`type`, `buttons` array, `presetName`, `partyCurrent`/`partyMax`, and `undefined` instead of empty strings `""`), and ensured `#statusToggle` enables **before** dispatching `update-activity`.
+*   **Sanitized Empty RPC Fields in `setActivity()`**: Omitted empty strings for `url`, `details`, `details_url`, `state`, and `state_url` before calling `SET_ACTIVITY`, preventing Discord from silently rejecting payloads, and added legacy fallback from `activityType` to `type`.
+*   **Fixed Setup Wizard v2 Starter Preset Activation**: Stored `type` instead of `activityType`, forced `isEnabled = true` when activating a starter preset, and let `updatePresence()` perform Client ID switching after `pendingActivity` is populated to avoid race conditions.
+*   **Fixed Search Bar Icon Overlap**: Increased selector specificity for `.pp-search-wrap input[type="text"].pp-search-input` so the global `input[type="text"]` rule no longer overrides left padding over the search icon.
+*   **Fixed Manual Mode Context Bar Sync**: Synced `uiContext.setManualOverride()` inside the `manual-mode-changed` listener when switching to manual presets from Public Presets or the wizard.
+*   **Fixed Presets Without Client ID**: Allowed applying, customizing, and saving public presets that omit a custom Client ID by falling back cleanly to the global Client ID.
+
+---
+
 ## [2.1.1] - 2026-12-27
 **UPDATE 2.1.1: AUTO-UPDATER RESILIENCE, BACKGROUND UPDATES FOR HIDDEN STARTUP & REDUCED POLLING**
 

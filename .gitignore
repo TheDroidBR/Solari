@@ -28,6 +28,9 @@ latest-mac.yml
 # Experimental BetterDiscord plugin
 plugins/SolariExperiment.plugin.js
 
+# Unreleased Project Phoenix / Sunbird plugins (keep private)
+plugins/sunbird/
+
 # Microsoft SmartScreen submission guide
 microsoft-smartscreen-submission.md
 
