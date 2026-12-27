@@ -1,7 +1,7 @@
 {
   "name": "solari",
   "productName": "Solari",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Solari - Advanced Discord Rich Presence",
   "main": "src/main/bootstrap.js",
   "scripts": {

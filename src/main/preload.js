@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
             'notes-data-loaded',
             'notes-status-update',
             'update-status',
+            'update-check-finished',
+            'update-ready-notify',
             'download-progress',
             'show-changelog',
             'show-toast',

@@ -60,7 +60,15 @@ function getAutoUpdater() {
             }
             if (!isSilentCheck) {
                 sendStatus('downloading', `Downloading v${info.version}...`);
-                autoUpdater.downloadUpdate();
+                autoUpdater.downloadUpdate().catch((err) => {
+                    console.error('[Solari Updater] downloadUpdate failed:', err.message);
+                });
+            } else if (backgroundDownloadAllowed) {
+                console.log(`[Solari Updater] Background check: downloading NSIS v${info.version}...`);
+                autoUpdater.downloadUpdate().catch((err) => {
+                    console.error('[Solari Updater] Background NSIS download failed:', err.message);
+                    finishBackgroundCheck({ status: 'error', reason: err.message });
+                });
             } else {
                 console.log('[Solari Updater] Silent check: Suppressing automatic download.');
             }
@@ -68,7 +76,9 @@ function getAutoUpdater() {
 
         autoUpdater.on('update-not-available', (info) => {
             console.log(`[Solari Updater] No update available. Current: v${info.version}`);
-            if (!isSilentCheck) {
+            if (backgroundCheckInProgress) {
+                finishBackgroundCheck({ status: 'up_to_date', version: info && info.version ? info.version : versionHelper.getAppVersion() });
+            } else if (!isSilentCheck) {
                 finishSplashCheck(false);
             }
         });
@@ -87,7 +97,11 @@ function getAutoUpdater() {
             console.log(`[Solari Updater] Update downloaded (NSIS): v${info.version}`);
             updateReady = true;
             pendingDeltaRestart = false;
-            if (!isSilentCheck) {
+            readyUpdateVersion = info && info.version ? String(info.version) : readyUpdateVersion;
+            if (backgroundCheckInProgress) {
+                notifyBackgroundReady({ version: readyUpdateVersion, mode: 'full_installer' });
+                finishBackgroundCheck({ status: 'ready', version: readyUpdateVersion, mode: 'full_installer' });
+            } else if (!isSilentCheck) {
                 sendStatus('installing', 'Installing update...');
                 finishSplashCheck(true);
             }
@@ -97,6 +111,10 @@ function getAutoUpdater() {
             lastError = error;
             console.error('[Solari Updater] Update Error:', error);
 
+            if (backgroundCheckInProgress) {
+                finishBackgroundCheck({ status: 'error', reason: error && error.message ? error.message : 'Download failed' });
+                return;
+            }
             if (isSilentCheck) return;
 
             if (!isFallbackAttempt && CONSTANTS.UPDATE_URL_FALLBACK) {
@@ -139,12 +157,45 @@ let splashSender = null;
 let progressSender = null;
 let updateReady = false;
 let pendingDeltaRestart = false;
+let readyUpdateVersion = null;
 let lastError = null;
 let lastUpdateInfo = null;
 let isFallbackAttempt = false;
 let updateCheckResolve = null;
 let splashSafetyTimeout = null;
 let isSilentCheck = false;
+let isUpdateCheckRunning = false;
+let backgroundCheckInProgress = false;
+let backgroundDownloadAllowed = false;
+let backgroundCheckResolve = null;
+let onBackgroundUpdateReady = null;
+let notifiedReadyVersion = null;
+
+function setBackgroundUpdateReadyHandler(fn) {
+    onBackgroundUpdateReady = typeof fn === 'function' ? fn : null;
+}
+
+function notifyBackgroundReady(info) {
+    if (!info || !info.version) return;
+    if (notifiedReadyVersion === info.version) return;
+    notifiedReadyVersion = info.version;
+    if (onBackgroundUpdateReady) {
+        try {
+            onBackgroundUpdateReady(info);
+        } catch (err) {
+            console.warn('[Solari Updater] Background ready callback failed:', err.message);
+        }
+    }
+}
+
+function finishBackgroundCheck(result) {
+    backgroundDownloadAllowed = false;
+    if (backgroundCheckResolve) {
+        const resolve = backgroundCheckResolve;
+        backgroundCheckResolve = null;
+        resolve(result);
+    }
+}
 
 function finishSplashCheck(result) {
     if (splashSafetyTimeout) {
@@ -577,61 +628,186 @@ async function checkUpdateViaSplash() {
         return false;
     }
 
-    isSilentCheck = false;
-    isFallbackAttempt = false;
-    lastError = null;
-    updateReady = false;
-    pendingDeltaRestart = false;
-
-    sendStatus('checking', 'Checking for updates...');
-
-    // Step 1: Delta-first via delta-manifest.json
-    const feedUrls = [CONSTANTS.UPDATE_URL_PRIMARY, CONSTANTS.UPDATE_URL_FALLBACK].filter(Boolean);
-    const manifestHit = await fetchDeltaManifestFromFeeds(feedUrls);
-    if (manifestHit) {
-        const currentVersion = versionHelper.getAppVersion();
-        const hostVersion = versionHelper.getHostVersion();
-        const updatesRootDir = deltaPatchService.getUpdatesRootDir();
-        const baseReleaseDir = path.join(updatesRootDir, 'releases', currentVersion);
-
-        const deltaResult = await runDeltaUpdate({
-            manifest: manifestHit.manifest,
-            feedUrl: manifestHit.feedUrl,
-            currentVersion,
-            hostVersion,
-            updatesRootDir,
-            baseReleaseDir,
-            onStatus: sendStatus,
-            onProgress: sendProgress
-        });
-
-        if (deltaResult.status === 'up_to_date') {
-            console.log(`[Solari Updater] Up to date (delta check): v${currentVersion}`);
-            return false;
-        }
-        if (deltaResult.status === 'delta_ready') {
-            console.log(`[Solari Updater] Ready to relaunch into v${deltaResult.version} (${deltaResult.mode})`);
-            pendingDeltaRestart = true;
-            updateReady = true;
-            sendStatus('installing', `Applying update v${deltaResult.version}...`);
-            return true;
-        }
-
-        console.log(`[Solari Updater] Falling back to NSIS installer (reason: ${deltaResult.reason})`);
+    if (updateReady) {
+        console.log(`[Solari Updater] Update v${readyUpdateVersion || 'unknown'} already staged and ready.`);
+        return true;
     }
 
-    // Step 2: Fallback to electron-updater NSIS
-    return await runNsisFallbackViaSplash();
+    if (isUpdateCheckRunning) {
+        console.log('[Solari Updater] Update check already running; skipping duplicate splash check.');
+        return false;
+    }
+
+    isUpdateCheckRunning = true;
+    isSilentCheck = false;
+    backgroundDownloadAllowed = false;
+    isFallbackAttempt = false;
+    lastError = null;
+
+    try {
+        sendStatus('checking', 'Checking for updates...');
+
+        // Step 1: Delta-first via delta-manifest.json
+        const feedUrls = [CONSTANTS.UPDATE_URL_PRIMARY, CONSTANTS.UPDATE_URL_FALLBACK].filter(Boolean);
+        const manifestHit = await fetchDeltaManifestFromFeeds(feedUrls);
+        if (manifestHit) {
+            const currentVersion = versionHelper.getAppVersion();
+            const hostVersion = versionHelper.getHostVersion();
+            const updatesRootDir = deltaPatchService.getUpdatesRootDir();
+            const baseReleaseDir = path.join(updatesRootDir, 'releases', currentVersion);
+
+            const deltaResult = await runDeltaUpdate({
+                manifest: manifestHit.manifest,
+                feedUrl: manifestHit.feedUrl,
+                currentVersion,
+                hostVersion,
+                updatesRootDir,
+                baseReleaseDir,
+                onStatus: sendStatus,
+                onProgress: sendProgress
+            });
+
+            if (deltaResult.status === 'up_to_date') {
+                console.log(`[Solari Updater] Up to date (delta check): v${currentVersion}`);
+                return false;
+            }
+            if (deltaResult.status === 'delta_ready') {
+                console.log(`[Solari Updater] Ready to relaunch into v${deltaResult.version} (${deltaResult.mode})`);
+                pendingDeltaRestart = true;
+                updateReady = true;
+                readyUpdateVersion = deltaResult.version;
+                sendStatus('installing', `Applying update v${deltaResult.version}...`);
+                return true;
+            }
+
+            console.log(`[Solari Updater] Falling back to NSIS installer (reason: ${deltaResult.reason})`);
+        }
+
+        // Step 2: Fallback to electron-updater NSIS
+        return await runNsisFallbackViaSplash();
+    } finally {
+        isUpdateCheckRunning = false;
+    }
 }
 
 /**
- * Silent update check returning { hasUpdate, latestVersion, currentVersion, deliveryMode }.
+ * Check and download/stage updates silently in background (used when starting hidden or on periodic timer).
+ * Never shows a splash screen; notifies onBackgroundUpdateReady when ready to restart/install.
+ */
+async function checkAndStageUpdateInBackground() {
+    if (!electronApp || !electronApp.isPackaged || process.env.NODE_ENV === 'development') {
+        return { status: 'skipped' };
+    }
+
+    if (updateReady) {
+        return { status: 'already_ready', version: readyUpdateVersion, mode: pendingDeltaRestart ? 'delta_ready' : 'full_installer' };
+    }
+
+    if (isUpdateCheckRunning || backgroundCheckInProgress) {
+        return { status: 'busy' };
+    }
+
+    backgroundCheckInProgress = true;
+    isSilentCheck = true;
+    backgroundDownloadAllowed = false;
+
+    try {
+        const currentVersion = versionHelper.getAppVersion();
+        const hostVersion = versionHelper.getHostVersion();
+        const feedUrls = [CONSTANTS.UPDATE_URL_PRIMARY, CONSTANTS.UPDATE_URL_FALLBACK].filter(Boolean);
+
+        // Step 1: Try delta-first staging silently
+        const manifestHit = await fetchDeltaManifestFromFeeds(feedUrls, { timeoutMs: 8000 });
+        if (manifestHit) {
+            const updatesRootDir = deltaPatchService.getUpdatesRootDir();
+            const baseReleaseDir = path.join(updatesRootDir, 'releases', currentVersion);
+            const deltaResult = await runDeltaUpdate({
+                manifest: manifestHit.manifest,
+                feedUrl: manifestHit.feedUrl,
+                currentVersion,
+                hostVersion,
+                updatesRootDir,
+                baseReleaseDir,
+                onStatus: null,
+                onProgress: null
+            });
+
+            if (deltaResult.status === 'up_to_date') {
+                return { status: 'up_to_date', version: currentVersion };
+            }
+            if (deltaResult.status === 'delta_ready') {
+                pendingDeltaRestart = true;
+                updateReady = true;
+                readyUpdateVersion = deltaResult.version;
+                console.log(`[Solari Updater] Background delta staged: v${deltaResult.version} (${deltaResult.mode})`);
+                notifyBackgroundReady({ version: deltaResult.version, mode: deltaResult.mode });
+                return { status: 'ready', version: deltaResult.version, mode: deltaResult.mode };
+            }
+            console.log(`[Solari Updater] Background falling back to NSIS (reason: ${deltaResult.reason})`);
+        }
+
+        // Step 2: Background NSIS download via electron-updater (no splash timeout)
+        const updater = getAutoUpdater();
+        if (!updater) {
+            return { status: 'unavailable' };
+        }
+
+        backgroundDownloadAllowed = true;
+        updater.setFeedURL({
+            provider: 'generic',
+            url: CONSTANTS.UPDATE_URL_PRIMARY,
+            useMultipleRangeRequest: false
+        });
+
+        return await new Promise((resolve) => {
+            backgroundCheckResolve = resolve;
+            updater.checkForUpdates().catch((err) => {
+                console.warn('[Solari Updater] Background checkForUpdates failed:', err.message);
+                finishBackgroundCheck({ status: 'error', reason: err.message });
+            });
+        });
+    } catch (err) {
+        console.warn('[Solari Updater] Background update error:', err.message);
+        return { status: 'error', reason: err.message };
+    } finally {
+        backgroundDownloadAllowed = false;
+        backgroundCheckInProgress = false;
+        backgroundCheckResolve = null;
+        if (!isUpdateCheckRunning) {
+            isSilentCheck = false;
+        }
+    }
+}
+
+/**
+ * Silent update check returning { hasUpdate, latestVersion, currentVersion, deliveryMode, ready }.
  * Does NOT download; prefers delta-manifest.json and falls back to electron-updater.
  */
 async function checkUpdateSilent() {
-    isSilentCheck = true;
     const currentVersion = versionHelper.getAppVersion();
     const hostVersion = versionHelper.getHostVersion();
+
+    if (updateReady && readyUpdateVersion) {
+        return {
+            hasUpdate: true,
+            latestVersion: readyUpdateVersion,
+            currentVersion,
+            deliveryMode: pendingDeltaRestart ? 'delta_ready' : 'nsis_ready',
+            ready: true
+        };
+    }
+
+    if (isUpdateCheckRunning || backgroundCheckInProgress) {
+        return {
+            hasUpdate: false,
+            latestVersion: currentVersion,
+            currentVersion,
+            deliveryMode: 'busy',
+            ready: false
+        };
+    }
+
+    isSilentCheck = true;
 
     try {
         const feedUrls = [CONSTANTS.UPDATE_URL_PRIMARY, CONSTANTS.UPDATE_URL_FALLBACK].filter(Boolean);
@@ -646,13 +822,14 @@ async function checkUpdateSilent() {
                 hasUpdate: plan.hasUpdate,
                 latestVersion: plan.latestVersion,
                 currentVersion,
-                deliveryMode: plan.mode
+                deliveryMode: plan.mode,
+                ready: false
             };
         }
 
         const updater = getAutoUpdater();
         if (!updater) {
-            return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'none' };
+            return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'none', ready: false };
         }
 
         updater.setFeedURL({
@@ -665,12 +842,12 @@ async function checkUpdateSilent() {
         if (result && result.updateInfo) {
             const latestVersion = result.updateInfo.version;
             const hasUpdate = versionHelper.compareVersions(latestVersion, currentVersion) > 0;
-            return { hasUpdate, latestVersion, currentVersion, deliveryMode: 'full_installer' };
+            return { hasUpdate, latestVersion, currentVersion, deliveryMode: 'full_installer', ready: false };
         }
-        return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'up_to_date' };
+        return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'up_to_date', ready: false };
     } catch (err) {
         const updater = getAutoUpdater();
-        if (updater && CONSTANTS.UPDATE_URL_FALLBACK) {
+        if (updater && CONSTANTS.UPDATE_URL_FALLBACK && !isUpdateCheckRunning && !backgroundCheckInProgress) {
             console.warn('[Solari Updater] Silent check failed on primary, trying fallback...');
             try {
                 updater.setFeedURL({
@@ -682,15 +859,17 @@ async function checkUpdateSilent() {
                 if (result && result.updateInfo) {
                     const latestVersion = result.updateInfo.version;
                     const hasUpdate = versionHelper.compareVersions(latestVersion, currentVersion) > 0;
-                    return { hasUpdate, latestVersion, currentVersion, deliveryMode: 'full_installer' };
+                    return { hasUpdate, latestVersion, currentVersion, deliveryMode: 'full_installer', ready: false };
                 }
             } catch (fallbackErr) {
                 console.error('[Solari Updater] Silent check fallback also failed:', fallbackErr.message);
             }
         }
-        return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'error' };
+        return { hasUpdate: false, latestVersion: currentVersion, currentVersion, deliveryMode: 'error', ready: false };
     } finally {
-        isSilentCheck = false;
+        if (!isUpdateCheckRunning && !backgroundCheckInProgress) {
+            isSilentCheck = false;
+        }
     }
 }
 
@@ -731,17 +910,29 @@ function isPendingDeltaRestart() {
     return pendingDeltaRestart;
 }
 
+function isUpdateReady() {
+    return updateReady;
+}
+
+function getReadyUpdateVersion() {
+    return readyUpdateVersion;
+}
+
 function getLastUpdateInfo() {
     return lastUpdateInfo;
 }
 
 module.exports = {
     setSplashSenders,
+    setBackgroundUpdateReadyHandler,
     checkUpdateViaSplash,
+    checkAndStageUpdateInBackground,
     checkUpdateSilent,
     installUpdateAndRestart,
     setPrimaryUpdateUrl,
     isPendingDeltaRestart,
+    isUpdateReady,
+    getReadyUpdateVersion,
     getLastUpdateInfo,
     // Exported for unit testing
     selectDeliveryMode,

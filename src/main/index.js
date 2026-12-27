@@ -17,7 +17,7 @@
  */
 
 const _startupBegin = Date.now();
-const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, powerMonitor, globalShortcut, dialog, net, session } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, shell, powerMonitor, globalShortcut, dialog, net, session, Notification } = require('electron');
 if (!app.isReady()) {
     app.setName('Solari');
     app.setPath('userData', require('path').join(require('os').homedir(), 'AppData', 'Roaming', 'Solari'));
@@ -62,7 +62,17 @@ let activeBrowserProcess = null; // Track child process for browser window title
 const WindowManager = require('./managers/windowManager');
 const DataManager = require('./managers/dataManager');
 const HWMonitor = require('./managers/hwMonitor');
-const ProfileCardManager = require('./managers/profileCardManager');
+let ProfileCardManager;
+try {
+    ProfileCardManager = require('./managers/profileCardManager');
+} catch (_) {
+    ProfileCardManager = {
+        isLinked: async () => ({ linked: false }),
+        openAuthFlow: () => { },
+        unlink: async () => false,
+        updateCard: async () => false
+    };
+}
 const MultiRpcManager = require('./managers/multiRpcManager');
 
 // v1.10: --debug CLI flag support
@@ -1060,9 +1070,49 @@ ipcMain.handle('check-update-silent', async () => {
     return await UpdateManager.checkUpdateSilent();
 });
 
+let pendingBackgroundUpdateVersion = null;
+let backgroundUpdateInterval = null;
+
+function notifyUpdateReady(info) {
+    const version = (info && info.version) ? String(info.version) : '';
+    if (!version) return;
+    pendingBackgroundUpdateVersion = version;
+
+    if (tray) {
+        tray.setToolTip(`Solari — Update v${version} ready`);
+        updateTrayMenu();
+    }
+
+    sendToMainWindow('update-ready-notify', { version, mode: info.mode || 'delta_ready' });
+
+    try {
+        if (Notification && typeof Notification.isSupported === 'function' && Notification.isSupported()) {
+            const notif = new Notification({
+                title: `Solari v${version} ready`,
+                body: t_main('tray.updateReadyBody', 'Click to restart and apply the update.'),
+                icon: ICON_PATH
+            });
+            notif.on('click', () => {
+                UpdateManager.installUpdateAndRestart();
+            });
+            notif.show();
+        }
+    } catch (err) {
+        console.warn('[Solari] Failed to show update notification:', err.message);
+    }
+}
+
+UpdateManager.setBackgroundUpdateReadyHandler(notifyUpdateReady);
+
 // Trigger update via splash: use the SAME flow as the auto-update that already works
 // Instead of relaunching, hide the main window and run checkUpdateViaSplash() directly
 ipcMain.on('trigger-update-via-splash', async () => {
+    if (UpdateManager.isUpdateReady()) {
+        console.log('[Solari] Update already staged in background. Restarting to apply...');
+        UpdateManager.installUpdateAndRestart();
+        return;
+    }
+
     console.log('[Solari] User requested update via in-app button. Running update flow in current instance...');
 
     // 1. Hide the main window (same as if we were on splash screen)
@@ -1076,12 +1126,12 @@ ipcMain.on('trigger-update-via-splash', async () => {
     // 3. Connect updater_manager to this splash window
     UpdateManager.setSplashSenders(sendSplashStatus, sendSplashProgress);
 
-    // 4. Run the update check via electron-updater
+    // 4. Run the update check via electron-updater / delta updater
     const willRestart = await UpdateManager.checkUpdateViaSplash();
 
     if (willRestart) {
-        // electron-updater will handle install and restart natively
-        console.log('[Solari] Update downloaded, electron-updater will handle restart.');
+        // electron-updater or delta relaunch will handle install and restart natively
+        console.log('[Solari] Update ready, restarting to apply.');
         setTimeout(() => UpdateManager.installUpdateAndRestart(), 1000);
         return;
     }
@@ -1731,6 +1781,13 @@ function updateTrayMenu() {
         : [{ label: labels.noPresets, enabled: false }];
 
     const contextMenu = Menu.buildFromTemplate([
+        ...(pendingBackgroundUpdateVersion ? [
+            {
+                label: `🔄 ${t_main('tray.restartToUpdate', 'Restart to update')} (v${pendingBackgroundUpdateVersion})`,
+                click: () => { UpdateManager.installUpdateAndRestart(); }
+            },
+            { type: 'separator' }
+        ] : []),
         { label: labels.open, click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
         { type: 'separator' },
         {
@@ -9088,6 +9145,24 @@ app.whenReady().then(async () => {
         if (splashWindow && !splashWindow.isDestroyed()) {
             splashWindow.close();
         }
+        // Hidden auto-start must still check & stage updates in background so long-time users never get stuck
+        if (appSettings.autoCheckAppUpdates) {
+            setTimeout(() => {
+                UpdateManager.checkAndStageUpdateInBackground().catch((err) => {
+                    console.warn('[Solari] Hidden startup background update check failed:', err.message);
+                });
+            }, 15000);
+        }
+    }
+
+    // Periodic background update check every 4 hours for always-on instances
+    if (appSettings.autoCheckAppUpdates && !backgroundUpdateInterval) {
+        backgroundUpdateInterval = setInterval(() => {
+            if (!appSettings.autoCheckAppUpdates) return;
+            UpdateManager.checkAndStageUpdateInBackground().catch((err) => {
+                console.warn('[Solari] Periodic background update check failed:', err.message);
+            });
+        }, 4 * 60 * 60 * 1000);
     }
 
     // Phase 5: Create main window FIRST so renderer parses index.html in parallel with RPC/WS startup

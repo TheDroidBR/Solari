@@ -1,3 +1,21 @@
+## [2.1.1] - 2026-12-27
+**UPDATE 2.1.1: AUTO-UPDATER RESILIENCE, BACKGROUND UPDATES FOR HIDDEN STARTUP & REDUCED POLLING**
+
+---
+
+## ✨ New Features
+*   **Background Updates for Hidden Startup & Always-On Instances**: Users launching Solari minimized with Windows (`startWithWindows` + `startMinimized`) now check and stage updates silently in the background 15 seconds after startup (and every 4 hours while running). When an update is ready, Solari shows a native Windows notification and adds a **Restart to update** entry in the tray menu without interrupting games or Discord.
+*   **Update Ready Header State**: When a background update is staged, the header update button switches to **Restart vX.Y.Z** and applies the update immediately on click without re-downloading or reopening the splash screen.
+
+## 🐛 Bug Fixes
+*   **Fixed Stuck Update Button (`⏳`)**: Wired the missing `update-check-finished` listener in `ui-updater.js` so `#updateAvailableBtn` properly re-enables and displays an error toast if an update download fails or times out.
+*   **Updater Concurrency Guard**: Guarded `checkUpdateSilent()`, `checkUpdateViaSplash()`, and `checkAndStageUpdateInBackground()` against overlapping `isSilentCheck` / `setFeedURL` races, and ensured `downloadUpdate()` errors are caught cleanly.
+
+## ⚡ General Changes
+*   **Reduced Silent Update Polling**: Tuned background version checks in `ui-updater.js` from every 10 minutes to every 2 hours (initial delay 8s) to reduce unnecessary `latest.yml` traffic against GitHub Releases.
+
+---
+
 ## [2.1.0] - 2026-12-25
 **UPDATE 2.1.0: MULTI-RPC & PRIORITY ORDER, DELTA UPDATES, ELECTRON 45, INSTANT SPLASH, IN-PLACE PRESET EDITING & SOLARI MEDIA v2.3.0 BRIDGE**
 

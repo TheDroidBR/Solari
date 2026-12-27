@@ -1,0 +1,115 @@
+name: Release Windows Installer & Delta
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      min_host_version:
+        description: 'Minimum host version compatible with delta patches'
+        required: false
+        default: '2.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = $pkg.version.Trim()
+          $tag = "v$version"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+            $version = $tag -replace '^v', ''
+          }
+          $minHost = if ("${{ github.event.inputs.min_host_version }}") { "${{ github.event.inputs.min_host_version }}" } else { "2.1.0" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "min_host=$minHost" >> $env:GITHUB_OUTPUT
+          Write-Host "Building Solari $tag (version=$version, minHostVersion=$minHost)"
+
+      - name: Fetch previous release delta snapshot (if available)
+        shell: pwsh
+        run: |
+          $prevTag = "v2.1.0"
+          if ($prevTag -eq "${{ steps.ver.outputs.tag }}") { exit 0 }
+          try {
+            $url = "https://github.com/${{ github.repository }}/releases/download/$prevTag/delta-manifest.json"
+            $manifest = Invoke-RestMethod -Uri $url -TimeoutSec 15
+            if ($manifest -and $manifest.version -and $manifest.filesSha256) {
+              $snapDir = "release-snapshots/$($manifest.version)"
+              New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
+              $snap = @{
+                version = $manifest.version
+                createdAt = $manifest.releaseDate
+                fileCount = ($manifest.filesSha256.PSObject.Properties | Measure-Object).Count
+                filesSha256 = $manifest.filesSha256
+              } | ConvertTo-Json -Depth 10
+              Set-Content -Path "$snapDir/snapshot.json" -Value $snap -Encoding UTF8
+              Write-Host "Loaded snapshot for $($manifest.version)"
+            }
+          } catch {
+            Write-Host "No previous delta snapshot loaded: $($_.Exception.Message)"
+          }
+
+      - name: Build Windows NSIS installer
+        run: npm run build -- --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Build delta update bundle & manifest
+        run: node scripts/buildDeltaRelease.js --version "${{ steps.ver.outputs.version }}" --min-host-version "${{ steps.ver.outputs.min_host }}"
+
+      - name: Verify release artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem "Solari - Programa" -File | Select-Object Name, Length
+          Get-ChildItem "Solari - Programa/delta" -File | Select-Object Name, Length
+          if (-not (Test-Path "Solari - Programa/Solari-Setup.exe")) { throw "Missing Solari-Setup.exe" }
+          if (-not (Test-Path "Solari - Programa/latest.yml")) { throw "Missing latest.yml" }
+          if (-not (Test-Path "Solari - Programa/delta/delta-manifest.json")) { throw "Missing delta-manifest.json" }
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $raw = Get-Content CHANGELOG.md -Raw
+          $ver = [regex]::Escape("${{ steps.ver.outputs.version }}")
+          if ($raw -match "(?s)(## \[$ver\].*?)(?=\r?\n## \[|\z)") {
+            Set-Content -Path "RELEASE_NOTES.md" -Value $Matches[1].Trim() -Encoding UTF8
+          } else {
+            Set-Content -Path "RELEASE_NOTES.md" -Value "Solari ${{ steps.ver.outputs.tag }}" -Encoding UTF8
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "Solari ${{ steps.ver.outputs.tag }}"
+          body_path: RELEASE_NOTES.md
+          make_latest: true
+          files: |
+            Solari - Programa/Solari-Setup.exe
+            Solari - Programa/Solari-Setup.exe.blockmap
+            Solari - Programa/latest.yml
+            Solari - Programa/delta/delta-manifest.json
+            Solari - Programa/delta/solari-bundle-*.zip
+            Solari - Programa/delta/solari-delta-*.zip
